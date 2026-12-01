@@ -87,6 +87,11 @@ nix_cmd() {
     "${NIX_BIN}" --extra-experimental-features "nix-command flakes" --accept-flake-config "$@"
 }
 
+# `exec` cannot run a shell function — hand the real nix binary to exec.
+exec_nix() {
+    exec "${NIX_BIN}" --extra-experimental-features "nix-command flakes" --accept-flake-config "$@"
+}
+
 # Resolve the flake's ffmpeg-av2 into FFMPEG before entering the GUI/check/play
 # paths. `nix develop` also sets this via shellHook; exporting here covers
 # `nix run` and makes the value visible in run.sh logs.
@@ -119,11 +124,11 @@ main() {
     case "${MODE}" in
         shell)
             step "Entering the recorder Nix shell (exit to leave) ..."
-            exec nix_cmd develop "${SCRIPT_DIR}" --command "${SHELL:-bash}"
+            exec_nix develop "${SCRIPT_DIR}" --command "${SHELL:-bash}"
             ;;
         files)
             step "Opening the recordings folder in pcmanfm ..."
-            exec nix_cmd run "${SCRIPT_DIR}#files" -- "${MODE_ARGS[@]}"
+            exec_nix run "${SCRIPT_DIR}#files" -- "${MODE_ARGS[@]}"
             ;;
         player)
             if [ "${#MODE_ARGS[@]}" -eq 0 ]; then
@@ -132,7 +137,7 @@ main() {
             fi
             ensure_ffmpeg_env || exit 1
             step "Playing: ${MODE_ARGS[*]}"
-            exec nix_cmd run "${SCRIPT_DIR}#player" -- "${MODE_ARGS[@]}"
+            exec_nix run "${SCRIPT_DIR}#player" -- "${MODE_ARGS[@]}"
             ;;
         check)
             ensure_ffmpeg_env || exit 1
@@ -140,13 +145,13 @@ main() {
             if [ -z "${DISPLAY:-}" ]; then
                 warn "No DISPLAY: the window list will be empty; encoders are still checked."
             fi
-            exec nix_cmd develop "${SCRIPT_DIR}" --command env FFMPEG="${FFMPEG}" PATH="$(dirname "${FFMPEG}"):${PATH}" python3 scripts/hw_detect.py "${MODE_ARGS[@]}"
+            exec_nix develop "${SCRIPT_DIR}" --command env FFMPEG="${FFMPEG}" PATH="$(dirname "${FFMPEG}"):${PATH}" python3 scripts/hw_detect.py "${MODE_ARGS[@]}"
             ;;
         *)
             check_display || exit 1
             ensure_ffmpeg_env || exit 1
             step "Starting the recorder in the Nix shell ..."
-            exec nix_cmd develop "${SCRIPT_DIR}" --command env FFMPEG="${FFMPEG}" PATH="$(dirname "${FFMPEG}"):${PATH}" python3 scripts/gui.py "${MODE_ARGS[@]}"
+            exec_nix develop "${SCRIPT_DIR}" --command env FFMPEG="${FFMPEG}" PATH="$(dirname "${FFMPEG}"):${PATH}" python3 scripts/gui.py "${MODE_ARGS[@]}"
             ;;
     esac
 }
