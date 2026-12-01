@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""WASAPI loopback (internal) + microphone capture via SoundCard.
+"""Loopback (internal) + microphone capture via SoundCard, then xHE-AAC muxed.
 
-FFmpeg on Windows has no first-class WASAPI loopback demuxer, so system
-audio is captured here and muxed after the video encode stops.
+SoundCard talks to PulseAudio/PipeWire on Linux. FFmpeg has no portable
+loopback demuxer, so audio is captured here and muxed after the video encode
+stops.
 """
 
 from __future__ import annotations
@@ -41,7 +42,9 @@ class AudioDevice:
 def _require_soundcard() -> None:
     if sc is None:
         raise RuntimeError(
-            "Python package 'soundcard' is missing. Re-run run.cmd so pip can install requirements.txt."
+            "Python package 'soundcard' is missing (or its audio library did not "
+            "load). Run ./run.sh, which enters the Nix shell that provides "
+            "python, soundcard and libpulse."
         )
 
 
@@ -137,7 +140,7 @@ class AudioRecorder:
 
     def start(self) -> None:
         self.wav_path.parent.mkdir(parents=True, exist_ok=True)
-        self._thread = threading.Thread(target=self._run, name="wasapi-capture", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="pulse-capture", daemon=True)
         self._thread.start()
 
     def set_paused(self, paused: bool) -> None:
@@ -160,7 +163,11 @@ class AudioRecorder:
             lb = self.loopback or (default_loopback() if use_internal else None)
             mic = self.microphone or (default_microphone() if use_mic else None)
             if use_internal and lb is None:
-                raise RuntimeError("No WASAPI loopback device (internal / speaker audio).")
+                raise RuntimeError(
+                    "No loopback device for internal audio. The PulseAudio/"
+                    "PipeWire monitor source must exist (it does whenever a sink is "
+                    "playing)."
+                )
             if use_mic and mic is None:
                 raise RuntimeError("No microphone found.")
 

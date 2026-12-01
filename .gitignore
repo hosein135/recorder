@@ -2,6 +2,13 @@ __pycache__/
 *.py[cod]
 *.mp4
 *.mkv
+*.ivf
+*.obu
+*.m4a
+result
+result-*
+.direnv/
+.venv/
 *.wav
 *.tmp
 recordings/*

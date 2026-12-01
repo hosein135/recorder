@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Tkinter GUI: pick a window, FPS, resolution, quality, audio, record H.266/VVC."""
+"""Tkinter GUI: pick a window, FPS, resolution, quality, audio, record AV2/xHE-AAC."""
 
 from __future__ import annotations
 
 import math
-import os
 import shutil
 import sys
 import tempfile
@@ -18,17 +17,6 @@ _SCRIPTS = Path(__file__).resolve().parent
 _ROOT = _SCRIPTS.parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
-
-if sys.platform == "win32":
-    try:
-        import ctypes
-
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
 
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
@@ -59,12 +47,26 @@ from capture import (
     probe_summary,
     resolve_video_preset,
     sample_khz_to_hz,
-    snap_opus_rate,
+    snap_audio_rate,
 )
-from hwnd_grab import grab_thumb_ppm
+from desktop import (
+    WindowInfo,
+    cursor_pos,
+    escape_pressed,
+    grab_thumb_ppm,
+    left_button_down,
+    list_windows,
+    window_at_point,
+)
 from hw_detect import HardwareProfile, detect
-from player import find_mpc_hc, format_size, list_recordings, play_with_mpc
-from windows import WindowInfo, cursor_pos, escape_pressed, left_button_down, list_windows, window_at_point
+from player import (
+    find_player,
+    format_size,
+    list_recordings,
+    open_folder,
+    play_recording,
+    player_codec_report,
+)
 
 BG = "#f3f5f8"
 PANEL = "#ffffff"
@@ -719,7 +721,7 @@ class NumberStepper(tk.Frame):
 class RecorderApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Window Recorder  ·  H.266 / VVC")
+        self.title("Window Recorder  ·  AV2 / xHE-AAC")
         self.geometry("1080x800")
         self.minsize(920, 680)
         self.configure(bg=BG)
@@ -757,18 +759,6 @@ class RecorderApp(tk.Tk):
             return
         except tk.TclError:
             pass
-        if sys.platform == "win32":
-            try:
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                hwnd = user32.GetParent(self.winfo_id())
-                if not hwnd:
-                    hwnd = int(self.winfo_id())
-                user32.ShowWindow(int(hwnd), 3)
-                return
-            except Exception:
-                pass
         w = self.winfo_screenwidth()
         h = self.winfo_screenheight()
         self.geometry(f"{w}x{h}+0+0")
@@ -1002,7 +992,7 @@ class RecorderApp(tk.Tk):
         header.pack(fill="x", padx=18, pady=(16, 8))
         tk.Label(header, text=ico("video"), bg=BG, fg=ACCENT, font=(ICON_FONT, 20)).pack(side="left")
         ttk.Label(header, text="Window Recorder", style="Title.TLabel").pack(side="left", padx=(10, 0))
-        RoundBadge(header, "H.266  ·  VVC  ·  Opus", ACCENT_DIM, ACCENT, canvas_bg=BG).pack(side="left", padx=(12, 0))
+        RoundBadge(header, "AV2  ·  xHE-AAC", ACCENT_DIM, ACCENT, canvas_bg=BG).pack(side="left", padx=(12, 0))
         self.state_badge = RoundBadge(header, "READY", OK_BG, OK, canvas_bg=BG)
         self.state_badge.pack(side="right")
         self.time_label = ttk.Label(header, text="00:00:00", style="Timer.TLabel")
@@ -1156,7 +1146,7 @@ class RecorderApp(tk.Tk):
         RoundButton(
             rec_bar, text="Open folder", icon="folderopen", command=self._open_recordings_folder, canvas_bg=BG
         ).pack(side="left", padx=(8, 0))
-        ttk.Label(rec_bar, text="Double-click or Enter to play in MPC-HC", style="Hint.TLabel").pack(
+        ttk.Label(rec_bar, text="Double-click or Enter to play", style="Hint.TLabel").pack(
             side="left", padx=12
         )
         self.mpc_status = ttk.Label(rec_bar, text="", style="Muted.TLabel")
@@ -1353,7 +1343,7 @@ class RecorderApp(tk.Tk):
         self.loop_combo.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=8)
         ttk.Label(
             audio,
-            text="Opus in MP4 is always listed as 48 kHz in Windows Properties. Encoding still uses the kHz you set.",
+            text="xHE-AAC encodes at 44.1 or 48 kHz; any other rate you set is resampled at mux time.",
             style="Side.TLabel",
         ).pack(anchor="w", padx=2, pady=(8, 0))
 
@@ -1430,20 +1420,28 @@ class RecorderApp(tk.Tk):
             self.hw = None
         if self.hw:
             self._log(self.hw.summary())
-            if not self.hw.has_libvvenc:
-                self._log("ERROR: " + (self.hw.vvenc_skip_reason or "libvvenc missing"))
-            if not getattr(self.hw, "has_libopus", False):
-                self._log("ERROR: FFmpeg has no libopus. Install the Gyan.FFmpeg full build.")
+            if not self.hw.has_av2:
+                self._log("ERROR: " + (self.hw.av2_skip_reason or "libavm-av2 missing"))
+            if not self.hw.has_xhe_aac:
+                self._log(
+                    "ERROR: " + (self.hw.xhe_aac_skip_reason or "libfdk_xhe_aac missing")
+                )
+            if self.hw.capture_skip_reason:
+                self._log("ERROR: " + self.hw.capture_skip_reason)
         self.refresh_windows()
         self.refresh_audio()
         self.refresh_recordings(log=True)
-        mpc = find_mpc_hc()
-        if mpc:
-            self._log(f"MPC-HC: {mpc}")
-            self.mpc_status.configure(text=mpc.name)
+        player = find_player()
+        if player:
+            self._log(f"Player: {player}")
+            self._log(player_codec_report(player))
+            self.mpc_status.configure(text=player.name)
         else:
-            self._log("MPC-HC not found. Re-run run.cmd to install clsid2.mpc-hc 2.8.2.")
-            self.mpc_status.configure(text="MPC-HC missing")
+            self._log(
+                "No AV2 + xHE-AAC player found. Start via ./run.sh so the "
+                "bundled ffmpeg-av2 ffplay is on PATH."
+            )
+            self.mpc_status.configure(text="player missing")
         self.status_var.set("Ready  ·  F9 to record")
 
     def _log(self, msg: str) -> None:
@@ -1473,7 +1471,14 @@ class RecorderApp(tk.Tk):
             self._log(f"Window list failed: {exc}")
             return
         self._apply_filter(prefer_hwnd=keep_hwnd)
-        chrome = [w for w in self.windows if w.exe.lower() in ("chrome.exe", "msedge.exe")]
+        chrome = [
+            w
+            for w in self.windows
+            if any(
+                bit in (w.exe or "").lower()
+                for bit in ("chrome", "chromium", "msedge", "microsoft-edge")
+            )
+        ]
         self._log(
             f"Found {len(self.windows) - 1} windows"
             + (f", including {len(chrome)} Chrome/Edge" if chrome else ", no Chrome/Edge yet")
@@ -1941,9 +1946,10 @@ class RecorderApp(tk.Tk):
         folder = Path(self.dir_var.get().strip() or self.output_dir)
         folder.mkdir(parents=True, exist_ok=True)
         try:
-            os.startfile(folder)  # type: ignore[attr-defined]
-        except AttributeError:
-            messagebox.showinfo("Folder", str(folder))
+            open_folder(folder)
+            self._log(f"Opened in the file manager: {folder}")
+        except Exception as exc:
+            messagebox.showinfo("Folder", f"{folder}\n\n{exc}")
 
     def _device_by_label(self, items: list[AudioDevice], label: str) -> AudioDevice | None:
         for item in items:
@@ -1973,17 +1979,18 @@ class RecorderApp(tk.Tk):
         if self.hw is None:
             messagebox.showerror("Recorder", "Hardware detection has not finished.")
             return
-        if not self.hw.has_libvvenc:
+        if not self.hw.has_av2:
             messagebox.showerror(
-                "H.266 unavailable",
-                self.hw.vvenc_skip_reason
-                or "FFmpeg has no libvvenc. Install the Gyan.FFmpeg *full* build via run.cmd.",
+                "AV2 unavailable",
+                self.hw.av2_skip_reason
+                or "FFmpeg has no libavm-av2. Start via ./run.sh.",
             )
             return
-        if not getattr(self.hw, "has_libopus", False):
+        if not self.hw.has_xhe_aac:
             messagebox.showerror(
-                "Opus unavailable",
-                "FFmpeg has no libopus. Install the Gyan.FFmpeg *full* build via run.cmd.",
+                "xHE-AAC unavailable",
+                self.hw.xhe_aac_skip_reason
+                or "FFmpeg has no libfdk_xhe_aac. Start via ./run.sh.",
             )
             return
         window = self._selected_window()
@@ -2027,7 +2034,7 @@ class RecorderApp(tk.Tk):
         if mode in ("internal", "both") and loop is None:
             messagebox.showerror(
                 "Recorder",
-                "No WASAPI loopback device. Internal (speaker) audio cannot be captured on this machine.",
+                "No loopback device. Internal (speaker) audio cannot be captured on this machine.",
             )
             return
 
@@ -2063,7 +2070,7 @@ class RecorderApp(tk.Tk):
         self._tick()
         self._log(
             f"Recording {window.label()} @ {fps} fps, {preset}, quality {quality}, "
-            f"Opus {audio_kbps} kb/s {snap_opus_rate(sample_rate) // 1000} kHz -> {cfg.output.name}"
+            f"xHE-AAC {audio_kbps} kb/s {snap_audio_rate(sample_rate) // 1000} kHz -> {cfg.output.name}"
         )
 
     def _tick(self) -> None:
@@ -2210,8 +2217,8 @@ class RecorderApp(tk.Tk):
         if path is None:
             return
         try:
-            play_with_mpc(path)
-            self._log(f"Playing in MPC-HC: {path.name}")
+            play_recording(path)
+            self._log(f"Playing: {path.name}")
         except Exception as exc:
             messagebox.showerror("Playback", str(exc))
 

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Runtime hardware + FFmpeg capability detection — never hardcodes host topology.
 
-Adapted from ../animation1/scripts/hw_detect.py:
-  live Win32 adapters, nvidia-smi, encoder *probe* (not merely listed),
-  DXGI vs GDI capture, CPU thread budget for libvvenc.
+Live adapters, nvidia-smi, encoder *probe* (not merely listed), capture
+backend, CPU thread budget for the AV2 (AVM) encoder.
 
-H.266 / VVC: consumer NVIDIA NVENC and Intel QSV do not encode VVC.
-The recorder always encodes with libvvenc (CPU). A GPU may still be used
-for DXGI Desktop Duplication capture when FFmpeg's ddagrab filter exists.
+AV2 / xHE-AAC: no GPU encodes AV2 and no stock FFmpeg has either encoder.
+Video is encoded with libavm-av2 (AOMedia Video Model) and audio with
+libfdk_xhe_aac (Fraunhofer libfdk-xhe-aac); both are probed for real before
+the Record button is allowed to start.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,31 +34,26 @@ class HardwareProfile:
     has_cuda: bool = False
     has_nvenc: bool = False
     has_qsv: bool = False
-    has_libvvenc: bool = False
-    has_libopus: bool = False
-    has_gdigrab: bool = False
-    has_ddagrab: bool = False
-    has_dshow: bool = False
+    has_av2: bool = False
+    has_xhe_aac: bool = False
+    has_x11grab: bool = False
     ffmpeg_path: str | None = None
     ffmpeg_version: str = ""
     nvidia_smi: str | None = None
     nvenc_skip_reason: str | None = None
     qsv_skip_reason: str | None = None
-    vvenc_skip_reason: str | None = None
+    av2_skip_reason: str | None = None
+    xhe_aac_skip_reason: str | None = None
     capture_skip_reason: str | None = None
 
-    def recommended_vvenc_preset(self, fps: int) -> str:
-        """Pick a live-encode VVenC preset from CPU + target fps."""
+    def recommended_av2_cpu_used(self, fps: int) -> str:
+        """Pick an AVM cpu-used level: higher is faster, lower is denser."""
         threads = max(1, self.cpu_count)
-        if fps >= 50 and threads < 12:
-            return "faster"
-        if fps >= 30 and threads < 8:
-            return "faster"
-        if threads >= 16:
-            return "fast"
-        return "faster"
+        if fps >= 30 or threads < 8:
+            return "9"
+        return "8"
 
-    def recommended_vvenc_threads(self) -> int:
+    def recommended_av2_threads(self) -> int:
         return max(1, self.cpu_count - 1)
 
     def summary(self) -> str:
@@ -68,8 +62,8 @@ class HardwareProfile:
         return (
             f"CPU={self.cpu_name} ({self.cpu_count} threads) | "
             f"NVIDIA=[{nvidia}] IntelGPU=[{intel}] "
-            f"libvvenc={self.has_libvvenc} libopus={self.has_libopus} "
-            f"ddagrab={self.has_ddagrab} gdigrab={self.has_gdigrab}"
+            f"libavm-av2={self.has_av2} libfdk_xhe_aac={self.has_xhe_aac} "
+            f"x11grab={self.has_x11grab}"
         )
 
 
@@ -113,18 +107,6 @@ def _ffmpeg_devices(ffmpeg: str) -> set[str]:
     return names
 
 
-def _ffmpeg_filters(ffmpeg: str) -> set[str]:
-    proc = _run([ffmpeg, "-hide_banner", "-filters"])
-    if not proc or proc.returncode != 0:
-        return set()
-    names: set[str] = set()
-    for line in proc.stdout.splitlines():
-        m = re.match(r"^\s*\S+\s+(\S+)\s+", line)
-        if m:
-            names.add(m.group(1))
-    return names
-
-
 def _ffmpeg_version_line(ffmpeg: str) -> str:
     proc = _run([ffmpeg, "-version"])
     if not proc or not proc.stdout:
@@ -139,10 +121,17 @@ def _nvidia_gpus(nvidia_smi: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("GPU ")]
 
 
-def _probe_encoder(ffmpeg: str, codec: str, extra: list[str], pix_fmt: str | None = None) -> bool:
+def _probe_encoder(
+    ffmpeg: str,
+    codec: str,
+    extra: list[str],
+    pix_fmt: str | None = None,
+    fmt: str = "matroska",
+    name: str = "probe.mkv",
+) -> bool:
     """True only if FFmpeg can open the encoder on this machine (not merely list it)."""
     with tempfile.TemporaryDirectory(prefix="rec_enc_probe_") as tmp:
-        out = Path(tmp) / "probe.mkv"
+        out = Path(tmp) / name
         cmd = [
             ffmpeg,
             "-hide_banner",
@@ -157,64 +146,68 @@ def _probe_encoder(ffmpeg: str, codec: str, extra: list[str], pix_fmt: str | Non
         ]
         if pix_fmt:
             cmd += ["-pix_fmt", pix_fmt]
-        cmd += ["-c:v", codec, *extra, "-f", "matroska", "-y", str(out)]
-        proc = _run(cmd, timeout=40.0)
+        cmd += ["-c:v", codec, *extra, "-f", fmt, "-y", str(out)]
+        proc = _run(cmd, timeout=120.0)
         if not proc or proc.returncode != 0:
             return False
         return out.is_file() and out.stat().st_size > 0
 
 
-def _powershell() -> str | None:
-    """Windows PowerShell 5.1, even when it is not on PATH."""
-    if sys.platform != "win32":
-        return None
-    windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
-    for rel in (
-        r"System32\WindowsPowerShell\v1.0\powershell.exe",
-        r"Sysnative\WindowsPowerShell\v1.0\powershell.exe",
-        r"SysWOW64\WindowsPowerShell\v1.0\powershell.exe",
-    ):
-        candidate = os.path.join(windir, rel)
-        if os.path.isfile(candidate):
-            return candidate
-    return shutil.which("powershell") or shutil.which("pwsh")
+def _probe_audio_encoder(ffmpeg: str, codec: str) -> bool:
+    """Encode a short tone so a listed-but-unusable encoder is caught."""
+    with tempfile.TemporaryDirectory(prefix="rec_aud_probe_") as tmp:
+        out = Path(tmp) / "probe.m4a"
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.4:sample_rate=48000",
+            "-c:a",
+            codec,
+            "-b:a",
+            "32k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-y",
+            str(out),
+        ]
+        proc = _run(cmd, timeout=60.0)
+        if not proc or proc.returncode != 0:
+            return False
+        return out.is_file() and out.stat().st_size > 0
 
 
 def _cpu_name() -> str:
-    if sys.platform == "win32":
-        powershell = _powershell()
-        if not powershell:
-            return platform.processor() or platform.machine() or "Unknown CPU"
-        proc = _run(
-            [
-                powershell,
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
-            ]
-        )
-        if proc and proc.returncode == 0 and proc.stdout.strip():
-            return re.sub(r"\s+", " ", proc.stdout.strip())
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.lower().startswith("model name"):
+                    name = line.split(":", 1)[1].strip()
+                    if name:
+                        return re.sub(r"\s+", " ", name)
+    except OSError:
+        pass
     return platform.processor() or platform.machine() or "Unknown CPU"
 
 
-def _windows_video_controllers() -> list[str]:
-    if sys.platform != "win32":
-        return []
-    powershell = _powershell()
-    if not powershell:
-        return []
-    proc = _run(
-        [
-            powershell,
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }",
-        ]
-    )
+def _video_controllers() -> list[str]:
+    """GPU names from lspci. Reporting only."""
+    proc = _run(["lspci"])
     if not proc or proc.returncode != 0:
         return []
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    names: list[str] = []
+    for line in proc.stdout.splitlines():
+        if re.search(r"(VGA compatible|3D|Display) controller", line):
+            name = line.split(":", 2)[-1].strip()
+            if name:
+                names.append(name)
+    return names
 
 
 def _classify_adapters(
@@ -243,10 +236,14 @@ def _classify_adapters(
 
 def detect() -> HardwareProfile:
     cpu = os.cpu_count() or 1
+    # FFMPEG points the recorder at a build that has libavm (AV2) and
+    # libfdk-xhe-aac; stock builds have neither encoder.
+    ffmpeg_env = os.environ.get("FFMPEG", "").strip()
+    ffmpeg_path = shutil.which(ffmpeg_env) if ffmpeg_env else shutil.which("ffmpeg")
     profile = HardwareProfile(
         cpu_count=cpu,
         cpu_name=_cpu_name(),
-        ffmpeg_path=shutil.which("ffmpeg"),
+        ffmpeg_path=ffmpeg_path or (ffmpeg_env or None),
         nvidia_smi=shutil.which("nvidia-smi"),
     )
 
@@ -257,7 +254,7 @@ def detect() -> HardwareProfile:
     else:
         profile.nvenc_skip_reason = "nvidia-smi not found (NVIDIA driver not on PATH)"
 
-    adapters = _windows_video_controllers()
+    adapters = _video_controllers()
     nvidia, intel, other = _classify_adapters(adapters, smi_gpus)
     if not adapters and smi_gpus:
         nvidia = smi_gpus
@@ -268,40 +265,52 @@ def detect() -> HardwareProfile:
         profile.has_cuda = True
 
     if not profile.ffmpeg_path:
-        profile.vvenc_skip_reason = "ffmpeg not found on PATH"
-        profile.capture_skip_reason = "ffmpeg not found on PATH"
+        profile.av2_skip_reason = "ffmpeg not found on PATH (run via ./run.sh)"
+        profile.xhe_aac_skip_reason = "ffmpeg not found on PATH (run via ./run.sh)"
+        profile.capture_skip_reason = "ffmpeg not found on PATH (run via ./run.sh)"
         profile.qsv_skip_reason = "ffmpeg not found on PATH"
         return profile
 
     profile.ffmpeg_version = _ffmpeg_version_line(profile.ffmpeg_path)
     enc = _ffmpeg_encoders(profile.ffmpeg_path)
     devices = _ffmpeg_devices(profile.ffmpeg_path)
-    filters = _ffmpeg_filters(profile.ffmpeg_path)
 
-    profile.has_gdigrab = "gdigrab" in devices
-    profile.has_dshow = "dshow" in devices
-    profile.has_ddagrab = "ddagrab" in filters
-    if not profile.has_gdigrab and not profile.has_ddagrab:
-        profile.capture_skip_reason = "FFmpeg build has neither gdigrab nor ddagrab"
-
-    profile.has_libopus = "libopus" in enc
-
-    if "libvvenc" in enc:
-        profile.has_libvvenc = _probe_encoder(
-            profile.ffmpeg_path,
-            "libvvenc",
-            ["-preset", "faster", "-qp", "40"],
-            pix_fmt="yuv420p10le",
+    profile.has_x11grab = "x11grab" in devices
+    if not os.environ.get("DISPLAY"):
+        profile.capture_skip_reason = (
+            "No DISPLAY — X11 capture needs an X session (Wayland via XWayland)"
         )
-        if not profile.has_libvvenc:
-            profile.vvenc_skip_reason = (
-                "FFmpeg lists libvvenc but the VVC encode probe failed "
-                "(need Gyan *full* build, not essentials)"
+    elif not profile.has_x11grab:
+        profile.capture_skip_reason = "FFmpeg build has no x11grab capture device"
+
+    if "libavm-av2" in enc:
+        profile.has_av2 = _probe_encoder(
+            profile.ffmpeg_path,
+            "libavm-av2",
+            ["-crf", "45", "-b:v", "0", "-cpu-used", "9"],
+            pix_fmt="yuv420p",
+            fmt="ivf",
+            name="probe.ivf",
+        )
+        if not profile.has_av2:
+            profile.av2_skip_reason = (
+                "FFmpeg lists libavm-av2 but the AV2 encode probe failed "
+                "(the AV2 encoder needs the AVM reference library)"
             )
     else:
-        profile.vvenc_skip_reason = (
-            "FFmpeg build has no libvvenc — install Gyan.FFmpeg full "
-            "(essentials builds omit H.266)"
+        profile.av2_skip_reason = (
+            "FFmpeg build has no libavm-av2 — use ./run.sh (bundles ffmpeg-av2)"
+        )
+
+    if "libfdk_xhe_aac" in enc:
+        profile.has_xhe_aac = _probe_audio_encoder(profile.ffmpeg_path, "libfdk_xhe_aac")
+        if not profile.has_xhe_aac:
+            profile.xhe_aac_skip_reason = (
+                "FFmpeg lists libfdk_xhe_aac but the xHE-AAC encode probe failed"
+            )
+    else:
+        profile.xhe_aac_skip_reason = (
+            "FFmpeg build has no libfdk_xhe_aac — use ./run.sh (bundles ffmpeg-av2)"
         )
 
     if "h264_nvenc" in enc and profile.nvidia_gpus:
@@ -335,7 +344,7 @@ def detect() -> HardwareProfile:
 
 def involvement_rows(hw: HardwareProfile, fps: int = 30) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
-    preset = hw.recommended_vvenc_preset(fps)
+    cpu_used = hw.recommended_av2_cpu_used(fps)
 
     nvidia_label = "External / discrete NVIDIA GPU"
     if not hw.nvidia_gpus:
@@ -348,19 +357,11 @@ def involvement_rows(hw: HardwareProfile, fps: int = 30) -> list[dict[str, str]]
         )
     else:
         names = "; ".join(hw.nvidia_gpus)
-        if hw.has_ddagrab:
-            detail = (
-                f"{names} | DXGI Desktop Duplication (ddagrab) may copy frames on this GPU. "
-                f"NVENC cannot encode H.266/VVC — encode stays on libvvenc."
-            )
-            status = "INVOLVED (capture only)"
-        else:
-            detail = (
-                f"{names} | not used. NVENC has no H.266 encoder; "
-                f"this FFmpeg build also has no ddagrab capture filter."
-            )
-            status = "NOT involved"
-        rows.append({"device": nvidia_label, "status": status, "detail": detail})
+        detail = (
+            f"{names} | not used for encode. NVENC has no AV2 encoder — "
+            f"encode stays on libavm-av2 (CPU)."
+        )
+        rows.append({"device": nvidia_label, "status": "NOT involved", "detail": detail})
 
     intel_label = "Internal Intel GPU (iGPU / Arc)"
     if not hw.intel_gpus:
@@ -374,32 +375,32 @@ def involvement_rows(hw: HardwareProfile, fps: int = 30) -> list[dict[str, str]]
     else:
         names = "; ".join(hw.intel_gpus)
         detail = (
-            f"{names} | Quick Sync can decode VVC on some Arc/Lunar Lake chips "
-            f"but does not encode VVC. Encode is libvvenc on the CPU."
+            f"{names} | Quick Sync does not encode AV2. "
+            f"Encode is libavm-av2 on the CPU."
         )
-        if hw.has_ddagrab:
-            detail += " DXGI capture may run on this adapter."
-            status = "INVOLVED (capture only)"
-        else:
-            status = "NOT involved"
-        rows.append({"device": intel_label, "status": status, "detail": detail})
+        rows.append({"device": intel_label, "status": "NOT involved", "detail": detail})
 
     is_intel_cpu = "intel" in hw.cpu_name.lower()
     cpu_label = "Intel CPU" if is_intel_cpu else f"CPU ({hw.cpu_name.split()[0] if hw.cpu_name else 'host'})"
-    vvenc = (
-        f"H.266 encode via libvvenc preset={preset} threads≈{hw.recommended_vvenc_threads()}"
-        if hw.has_libvvenc
-        else f"libvvenc UNAVAILABLE — {hw.vvenc_skip_reason}"
+    av2 = (
+        f"AV2 encode via libavm-av2 cpu-used={cpu_used} "
+        f"threads≈{hw.recommended_av2_threads()}"
+        if hw.has_av2
+        else f"libavm-av2 UNAVAILABLE — {hw.av2_skip_reason}"
     )
-    grab = "gdigrab (GDI window grab)" if hw.has_gdigrab else "no gdigrab"
-    if hw.has_ddagrab:
-        grab += " + ddagrab (DXGI) fallback"
+    aac = (
+        "xHE-AAC encode via libfdk_xhe_aac"
+        if hw.has_xhe_aac
+        else f"libfdk_xhe_aac UNAVAILABLE — {hw.xhe_aac_skip_reason}"
+    )
+    grab = "libX11 window grab" if not hw.capture_skip_reason else "no X11 display"
     cpu_roles = [
         f"{hw.cpu_name} — {hw.cpu_count} logical threads",
         "GUI orchestration",
         grab,
-        "WASAPI loopback / microphone mix",
-        vvenc,
+        "loopback / microphone mix",
+        av2,
+        aac,
     ]
     rows.append(
         {
@@ -431,23 +432,24 @@ def format_involvement_report(hw: HardwareProfile, fps: int = 30) -> str:
         lines.append(f"  Other:  {', '.join(hw.other_gpus)}")
     lines += [
         f"  FFmpeg: {hw.ffmpeg_version or hw.ffmpeg_path or '(missing)'}",
-        f"  Caps:   libvvenc={hw.has_libvvenc} libopus={hw.has_libopus} "
-        f"gdigrab={hw.has_gdigrab} ddagrab={hw.has_ddagrab} "
-        f"NVENC={hw.has_nvenc} QSV={hw.has_qsv}",
-        f"  Plan:   capture window via GDI; encode H.266 with libvvenc "
-        f"({hw.recommended_vvenc_preset(fps)}); audio Opus",
+        f"  Caps:   libavm-av2={hw.has_av2} libfdk_xhe_aac={hw.has_xhe_aac} "
+        f"x11grab={hw.has_x11grab} NVENC={hw.has_nvenc} QSV={hw.has_qsv}",
+        f"  Plan:   capture the window; encode AV2 with libavm-av2 "
+        f"(cpu-used {hw.recommended_av2_cpu_used(fps)}); audio xHE-AAC",
         "=== Involvement (this recorder) ===",
     ]
     for row in involvement_rows(hw, fps):
         lines.append(f"  [{row['status']}] {row['device']}")
         lines.append(f"           {row['detail']}")
-    if hw.vvenc_skip_reason and not hw.has_libvvenc:
-        lines.append(f"  WARNING: {hw.vvenc_skip_reason}")
+    if hw.av2_skip_reason and not hw.has_av2:
+        lines.append(f"  WARNING: {hw.av2_skip_reason}")
+    if hw.xhe_aac_skip_reason and not hw.has_xhe_aac:
+        lines.append(f"  WARNING: {hw.xhe_aac_skip_reason}")
     return "\n".join(lines)
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Detect GPUs/CPU/FFmpeg for the VVC recorder")
+    p = argparse.ArgumentParser(description="Detect GPUs/CPU/FFmpeg for the AV2 recorder")
     p.add_argument("--json", action="store_true")
     p.add_argument("--fps", type=int, default=30)
     args = p.parse_args()
@@ -462,13 +464,14 @@ def main() -> int:
                     "nvidia_gpus": hw.nvidia_gpus,
                     "intel_gpus": hw.intel_gpus,
                     "other_gpus": hw.other_gpus,
-                    "has_libvvenc": hw.has_libvvenc,
-                    "has_libopus": hw.has_libopus,
-                    "has_gdigrab": hw.has_gdigrab,
-                    "has_ddagrab": hw.has_ddagrab,
+                    "has_av2": hw.has_av2,
+                    "has_xhe_aac": hw.has_xhe_aac,
+                    "has_x11grab": hw.has_x11grab,
                     "has_nvenc": hw.has_nvenc,
                     "has_qsv": hw.has_qsv,
-                    "vvenc_skip_reason": hw.vvenc_skip_reason,
+                    "av2_skip_reason": hw.av2_skip_reason,
+                    "xhe_aac_skip_reason": hw.xhe_aac_skip_reason,
+                    "capture_skip_reason": hw.capture_skip_reason,
                     "ffmpeg_path": hw.ffmpeg_path,
                     "ffmpeg_version": hw.ffmpeg_version,
                     "involvement": involvement_rows(hw, args.fps),
@@ -479,7 +482,7 @@ def main() -> int:
         )
     else:
         print(format_involvement_report(hw, args.fps))
-    return 0 if hw.has_libvvenc and (hw.has_gdigrab or hw.has_ddagrab) else 2
+    return 0 if hw.has_av2 and hw.has_xhe_aac and not hw.capture_skip_reason else 2
 
 
 if __name__ == "__main__":

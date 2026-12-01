@@ -1,78 +1,197 @@
 #!/usr/bin/env python3
-"""Locate MPC-HC (Media Player Classic) and open recordings in it."""
+"""Find a player that can decode AV2 + xHE-AAC, and open folders.
+
+AV2 and xHE-AAC are new: a distro player usually cannot decode them. ffplay
+shipped next to the FFmpeg build the recorder encodes with always matches it
+bitstream-for-bit, so that build wins. Playback refuses players that cannot
+decode the streams in the selected file.
+"""
 
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
-MPC_NAMES = ("mpc-hc64.exe", "mpc-hc.exe")
+FILE_MANAGERS = ("xdg-open", "pcmanfm", "thunar", "nautilus", "dolphin", "nemo", "caja")
+
+# ffmpeg -decoders entries that can decode each stream.
+AV2_DECODERS = ("libavm-av2", "av2")
+# libfdk_aac (fdk-aac 3.x) decodes xHE-AAC; libmpeghdec / usac cover other builds.
+XHE_AAC_DECODERS = ("libmpeghdec", "xhe-aac", "usac", "libfdk_aac")
 
 
-def find_mpc_hc() -> Path | None:
-    for name in MPC_NAMES:
-        found = shutil.which(name)
-        if found:
-            return Path(found)
+def _ffmpeg_candidates() -> list[str]:
+    found: list[str] = []
+    env = os.environ.get("FFMPEG", "").strip()
+    if env:
+        found.append(env)
+    path = shutil.which("ffmpeg")
+    if path:
+        found.append(path)
+    return found
 
-    roots: list[Path] = []
-    pf = os.environ.get("ProgramFiles")
-    pf86 = os.environ.get("ProgramFiles(x86)")
-    local = os.environ.get("LOCALAPPDATA")
-    if pf:
-        roots.append(Path(pf) / "MPC-HC")
-    if pf86:
-        roots.append(Path(pf86) / "MPC-HC")
-    if local:
-        roots.append(Path(local) / "Programs" / "MPC-HC")
-        roots.append(Path(local) / "Microsoft" / "WinGet" / "Packages")
 
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for name in MPC_NAMES:
-            direct = root / name
-            if direct.is_file():
-                return direct
-        try:
-            for name in MPC_NAMES:
-                hit = next(root.rglob(name), None)
-                if hit is not None:
-                    return hit
-        except OSError:
-            continue
+def find_ffplay() -> Path | None:
+    """ffplay from the same build as the encoder FFmpeg, then any ffplay."""
+    for ffmpeg in _ffmpeg_candidates():
+        sibling = Path(ffmpeg).with_name("ffplay")
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return sibling
+    found = shutil.which("ffplay")
+    return Path(found) if found else None
+
+
+def _decoder_exe(player: Path) -> tuple[Path, bool]:
+    """The ffmpeg/ffplay binary whose decoders describe this player, and whether we can probe."""
+    if player.stem.lower().startswith("ffplay"):
+        sibling = player.with_name("ffmpeg")
+        return (sibling if sibling.is_file() else player), True
+    if player.stem.lower().startswith("ffmpeg"):
+        return player, True
+    return player, False
+
+
+def decode_support(player: Path) -> dict[str, bool]:
+    """{'av2': bool, 'xhe_aac': bool}; empty when the player cannot be probed."""
+    exe, probe = _decoder_exe(Path(player))
+    if not probe:
+        return {}
+    try:
+        proc = subprocess.run(
+            [str(exe), "-hide_banner", "-decoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return {
+        "av2": any(name in blob for name in AV2_DECODERS),
+        "xhe_aac": any(name in blob for name in XHE_AAC_DECODERS),
+    }
+
+
+def _needed_codecs(media: Path | None) -> tuple[bool, bool]:
+    """Return (need_av2, need_xhe_aac) for a recording path."""
+    if media is None:
+        return True, True
+    suffix = media.suffix.lower()
+    if suffix in {".ivf", ".obu"}:
+        return True, False
+    if suffix == ".m4a":
+        return False, True
+    # Muxed outputs (.mkv, …) and unknown containers carry both streams.
+    return True, True
+
+
+def can_play(player: Path, media: Path | None = None) -> bool:
+    support = decode_support(player)
+    if not support:
+        return False
+    need_av2, need_xhe = _needed_codecs(media)
+    if need_av2 and not support.get("av2"):
+        return False
+    if need_xhe and not support.get("xhe_aac"):
+        return False
+    return True
+
+
+def find_player(media: Path | None = None) -> Path | None:
+    """Prefer ffplay that decodes the codecs this recording needs."""
+    ffplay = find_ffplay()
+    if ffplay and can_play(ffplay, media):
+        return ffplay
     return None
 
 
-def play_with_mpc(media: Path) -> None:
-    exe = find_mpc_hc()
+def player_codec_report(player: Path) -> str:
+    """One log line saying whether this player can decode what the recorder writes."""
+    support = decode_support(player)
+    if not support:
+        return f"{player.name}: decoder list unavailable (cannot verify AV2 / xHE-AAC)"
+    av2 = "yes" if support["av2"] else "NO"
+    aac = "yes" if support["xhe_aac"] else "NO"
+    if support["av2"] and support["xhe_aac"]:
+        return f"{player.name}: decodes AV2={av2} xHE-AAC={aac} — recordings play here"
+    return (
+        f"{player.name}: decodes AV2={av2} xHE-AAC={aac} — run ./run.sh so the "
+        "bundled ffmpeg-av2 / ffplay is on PATH"
+    )
+
+
+def play_recording(media: Path) -> None:
+    media = Path(media)
+    exe = find_player(media)
     if exe is None:
+        ffplay = find_ffplay()
+        need_av2, need_xhe = _needed_codecs(media)
+        need = []
+        if need_av2:
+            need.append("AV2")
+        if need_xhe:
+            need.append("xHE-AAC")
+        need_txt = " + ".join(need) if need else "AV2 + xHE-AAC"
+        if ffplay is not None:
+            report = player_codec_report(ffplay)
+            raise FileNotFoundError(
+                f"ffplay was found but cannot decode {need_txt} for {media.name}.\n"
+                f"{report}\n"
+                "Use ./run.sh --play so the bundled ffmpeg-av2 ffplay is used."
+            )
         raise FileNotFoundError(
-            "MPC-HC was not found. Re-run run.cmd so winget can install clsid2.mpc-hc 2.8.2."
+            f"No player with {need_txt} decoders was found.\n"
+            "Use ./run.sh --play recordings/<file> (bundled ffmpeg-av2)."
         )
     if not media.is_file():
         raise FileNotFoundError(f"Recording is gone: {media}")
-    flags = 0
-    if sys.platform == "win32":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+
+    cmd = [str(exe), "-autoexit", "-loglevel", "error", "-window_title", media.name, str(media)]
     subprocess.Popen(
-        [str(exe), str(media)],
+        cmd,
         close_fds=True,
-        creationflags=flags,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def open_folder(folder: Path) -> None:
+    """Show a folder in the desktop's file manager (or xdg-open)."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    for name in FILE_MANAGERS:
+        exe = shutil.which(name)
+        if not exe:
+            continue
+        subprocess.Popen(
+            [exe, str(folder)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return
+
+    raise FileNotFoundError(
+        "No file manager found. ./run.sh provides pcmanfm and xdg-utils; install "
+        "one of " + ", ".join(FILE_MANAGERS) + " to open the output folder."
     )
 
 
 def list_recordings(folder: Path) -> list[Path]:
     if not folder.is_dir():
         return []
-    skip_bits = (".tmp.", ".gitkeep")
-    exts = {".mp4", ".mkv", ".webm", ".avi"}
+    skip_bits = (".tmp.", ".gitkeep", ".video.", ".audio.")
+    # .ivf/.obu hold a bare AV2 bitstream; .m4a holds the xHE-AAC audio that
+    # could not be muxed with it yet.
+    exts = {".mkv", ".mp4", ".webm", ".avi", ".ivf", ".obu", ".m4a"}
     out: list[Path] = []
     for path in folder.iterdir():
         if not path.is_file():

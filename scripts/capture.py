@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build and run the FFmpeg capture/encode pipeline (H.266 / libvvenc)."""
+"""Build and run the FFmpeg capture/encode pipeline (AV2 video, xHE-AAC audio)."""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -14,11 +14,17 @@ from pathlib import Path
 from typing import Callable
 
 from audio import AudioDevice, AudioMode, AudioRecorder
+from desktop import (
+    WindowGrabber,
+    WindowInfo,
+    WindowRestore,
+    grab_screen_bgra,
+    prepare_for_capture,
+    refresh_geometry,
+    window_is_maximized,
+    window_is_minimized,
+)
 from hw_detect import HardwareProfile
-from hwnd_grab import WindowGrabber, grab_screen_bgra
-from windows import WindowInfo, WindowRestore, prepare_for_capture, refresh_geometry, window_is_maximized, window_is_minimized
-
-CREATE_NO_WINDOW = 0x08000000
 
 DEFAULT_FPS = 5
 MIN_USEFUL_FPS = 1
@@ -30,7 +36,7 @@ MIN_USEFUL_AUDIO_KBPS = 24
 AUDIO_KBPS_MIN = 8
 AUDIO_KBPS_MAX = 256
 
-DEFAULT_SAMPLE_RATE = 16000
+DEFAULT_SAMPLE_RATE = 48000
 MIN_USEFUL_SAMPLE_RATE = 16000
 SAMPLE_RATE_MIN = 8000
 SAMPLE_RATE_MAX = 48000
@@ -38,7 +44,13 @@ DEFAULT_SAMPLE_KHZ = DEFAULT_SAMPLE_RATE // 1000
 MIN_USEFUL_SAMPLE_KHZ = MIN_USEFUL_SAMPLE_RATE // 1000
 SAMPLE_KHZ_MIN = SAMPLE_RATE_MIN // 1000
 SAMPLE_KHZ_MAX = SAMPLE_RATE_MAX // 1000
-OPUS_SAMPLE_RATES = (8000, 12000, 16000, 24000, 48000)
+# xHE-AAC (USAC) is defined for 44.1 and 48 kHz; every other rate is resampled.
+XHE_AAC_RATES = (44100, 48000)
+
+# AV2 comes from AVM (AOMedia Video Model) through FFmpeg's libavm wrapper.
+# xHE-AAC comes from Fraunhofer's libfdk-xhe-aac through libfdk_xhe_aac.
+VIDEO_ENCODER = "libavm-av2"
+AUDIO_ENCODER = "libfdk_xhe_aac"
 
 # Output height presets. Width follows the window so the picture stays in proportion.
 VIDEO_PRESETS = ("144p", "240p", "360p", "480p")
@@ -50,9 +62,9 @@ QUALITY_MIN = 0
 QUALITY_MAX = 100
 DEFAULT_QUALITY = 40
 MIN_USEFUL_QUALITY = 40
-# libvvenc QP: lower is sharper. 100 -> 16, 0 -> 51.
-QP_AT_QUALITY_100 = 16
-QP_AT_QUALITY_0 = 51
+# libavm-av2 cq-level: lower is sharper. 100 -> 10, 0 -> 63.
+CRF_AT_QUALITY_100 = 10
+CRF_AT_QUALITY_0 = 63
 
 
 @dataclass
@@ -81,21 +93,22 @@ def sample_khz_to_hz(khz: int) -> int:
     return clamp_sample_rate(int(khz) * 1000)
 
 
-def snap_opus_rate(n: int) -> int:
+def snap_audio_rate(n: int) -> int:
+    """Nearest sample rate the xHE-AAC encoder accepts (44.1 or 48 kHz)."""
     n = clamp_sample_rate(n)
-    return min(OPUS_SAMPLE_RATES, key=lambda rate: abs(rate - n))
+    return min(XHE_AAC_RATES, key=lambda rate: abs(rate - n))
 
 
 def clamp_quality(n: int) -> int:
     return max(QUALITY_MIN, min(QUALITY_MAX, int(n)))
 
 
-def quality_to_qp(quality: int) -> int:
-    """Map 0–100 quality onto a libvvenc QP. Higher quality uses a lower QP."""
+def quality_to_crf(quality: int) -> int:
+    """Map 0–100 quality onto the AV2 encoder's cq-level (CRF). Lower = sharper."""
     q = clamp_quality(quality)
-    span = QP_AT_QUALITY_0 - QP_AT_QUALITY_100
-    qp = QP_AT_QUALITY_100 + span * (QUALITY_MAX - q) / QUALITY_MAX
-    return int(round(qp))
+    span = CRF_AT_QUALITY_0 - CRF_AT_QUALITY_100
+    crf = CRF_AT_QUALITY_100 + span * (QUALITY_MAX - q) / QUALITY_MAX
+    return int(round(crf))
 
 
 def resolve_video_preset(name: str) -> tuple[str, int]:
@@ -118,8 +131,7 @@ def scaled_frame_size(src_w: int, src_h: int, preset: str) -> tuple[int, int]:
 
 def _ffprobe(hw: HardwareProfile) -> str:
     ffmpeg = Path(_ffmpeg(hw))
-    name = "ffprobe.exe" if ffmpeg.suffix.lower() == ".exe" else "ffprobe"
-    sibling = ffmpeg.with_name(name)
+    sibling = ffmpeg.with_name("ffprobe")
     if sibling.is_file():
         return str(sibling)
     return shutil.which("ffprobe") or "ffprobe"
@@ -143,7 +155,6 @@ def probe_summary(hw: HardwareProfile, path: Path) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return ""
@@ -214,39 +225,40 @@ def _sanitize_stem(title: str) -> str:
 def default_output_path(root: Path, window: WindowInfo) -> Path:
     stamp = time.strftime("%Y%m%d_%H%M%S")
     name = "desktop" if window.is_desktop else _sanitize_stem(window.title)
-    return root / f"{name}_{stamp}.mp4"
+    return root / f"{name}_{stamp}.mkv"
 
 
-def _vvenc_tail(hw: HardwareProfile, fps: int, video_quality: int, video_path: Path) -> list[str]:
-    # Fixed bitrate kept spending the full rate on a still screen, so files
-    # stayed large. Quality picks a QP instead: a quiet window uses few bits.
-    qp = quality_to_qp(video_quality)
+def _av2_tail(hw: HardwareProfile, fps: int, video_quality: int, video_path: Path) -> list[str]:
+    # Constant-quality AV2: the encoder spends bits only where the picture moves,
+    # so a still window stays small without a fixed bitrate.
+    crf = quality_to_crf(video_quality)
+    gop = max(1, int(fps) * 2)
     return [
         "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p10le",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
         "-r",
         str(fps),
         "-c:v",
-        "libvvenc",
-        "-preset",
-        hw.recommended_vvenc_preset(fps),
-        "-qp",
-        str(qp),
-        "-qpa",
+        VIDEO_ENCODER,
+        "-crf",
+        str(crf),
+        "-b:v",
+        "0",
+        "-cpu-used",
+        hw.recommended_av2_cpu_used(fps),
+        "-row-mt",
         "1",
-        "-period",
-        "4",
+        "-g",
+        str(gop),
         "-pix_fmt",
-        "yuv420p10le",
-        "-tag:v",
-        "vvc1",
+        "yuv420p",
         "-threads",
-        str(hw.recommended_vvenc_threads()),
+        str(hw.recommended_av2_threads()),
         "-an",
         "-flush_packets",
         "1",
         "-f",
-        "matroska",
+        "ivf",
         str(video_path),
     ]
 
@@ -277,7 +289,7 @@ def build_hwnd_cmd(
         str(fps),
         "-i",
         "-",
-        *_vvenc_tail(hw, fps, video_quality, video_path),
+        *_av2_tail(hw, fps, video_quality, video_path),
     ]
 
 
@@ -301,27 +313,61 @@ def build_video_cmd(
         "64",
     ]
 
-    if win.is_desktop and hw.has_ddagrab:
-        cmd += [
-            "-f",
-            "lavfi",
-            "-i",
-            f"ddagrab=0:framerate={fps}:draw_mouse=1,hwdownload,format=bgra",
-        ]
-    else:
-        cmd += [
-            "-f",
-            "gdigrab",
-            "-framerate",
-            str(fps),
-            "-draw_mouse",
-            "1",
-            "-i",
-            "desktop",
-        ]
+    # X11: grab the chosen region straight into the encoder.
+    display = os.environ.get("DISPLAY", ":0")
+    cmd += [
+        "-f",
+        "x11grab",
+        "-framerate",
+        str(fps),
+        "-draw_mouse",
+        "1",
+        "-video_size",
+        f"{win.width}x{win.height}",
+        "-i",
+        f"{display}+{win.x},{win.y}",
+    ]
 
-    cmd += _vvenc_tail(hw, fps, cfg.video_quality, video_path)
+    cmd += _av2_tail(hw, fps, cfg.video_quality, video_path)
     return cmd
+
+
+def _xhe_aac_args(audio_kbps: int, sample_rate: int) -> list[str]:
+    kbps = clamp_audio_kbps(audio_kbps)
+    rate = snap_audio_rate(sample_rate)
+    return [
+        "-filter:a",
+        f"aresample={rate}",
+        "-c:a",
+        AUDIO_ENCODER,
+        "-b:a",
+        f"{kbps}k",
+        "-ar",
+        str(rate),
+        "-ac",
+        "2",
+    ]
+
+
+def build_audio_cmd(
+    hw: HardwareProfile,
+    audio_path: Path,
+    output: Path,
+    audio_kbps: int = DEFAULT_AUDIO_KBPS,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> list[str]:
+    """xHE-AAC on its own, for when no container can hold the AV2 video."""
+    return [
+        _ffmpeg(hw),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(audio_path),
+        *_xhe_aac_args(audio_kbps, sample_rate),
+        str(output),
+    ]
 
 
 def build_mux_cmd(
@@ -334,8 +380,6 @@ def build_mux_cmd(
     comment: str = "",
 ) -> list[str]:
     ffmpeg = _ffmpeg(hw)
-    kbps = clamp_audio_kbps(audio_kbps)
-    rate = snap_opus_rate(sample_rate)
     cmd = [
         ffmpeg,
         "-y",
@@ -352,23 +396,10 @@ def build_mux_cmd(
         "1:a:0",
         "-c:v",
         "copy",
-        "-tag:v",
-        "vvc1",
-        "-filter:a",
-        f"aresample={rate}",
-        "-c:a",
-        "libopus",
-        "-application",
-        "audio",
-        "-vbr",
-        "off",
-        "-b:a",
-        f"{kbps}k",
-        "-ar",
-        str(rate),
+        *_xhe_aac_args(audio_kbps, sample_rate),
         "-shortest",
-        "-movflags",
-        "+faststart",
+        "-f",
+        "matroska",
     ]
     if comment:
         cmd += ["-metadata", f"comment={comment}"]
@@ -376,9 +407,8 @@ def build_mux_cmd(
     return cmd
 
 
-def remux_video_mp4(hw: HardwareProfile, src: Path, dest: Path) -> subprocess.CompletedProcess[str]:
-    """Copy VVC into a real MP4. Temp encode is Matroska so a stop cannot lose moov."""
-    flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
+def remux_video_mkv(hw: HardwareProfile, src: Path, dest: Path) -> subprocess.CompletedProcess[str]:
+    """Copy the AV2 stream into Matroska. Fails until mkv can carry AV2."""
     cmd = [
         _ffmpeg(hw),
         "-y",
@@ -392,10 +422,8 @@ def remux_video_mp4(hw: HardwareProfile, src: Path, dest: Path) -> subprocess.Co
         "-c:v",
         "copy",
         "-an",
-        "-tag:v",
-        "vvc1",
-        "-movflags",
-        "+faststart",
+        "-f",
+        "matroska",
         str(dest),
     ]
     return subprocess.run(
@@ -404,7 +432,6 @@ def remux_video_mp4(hw: HardwareProfile, src: Path, dest: Path) -> subprocess.Co
         text=True,
         encoding="utf-8",
         errors="replace",
-        creationflags=flags,
     )
 
 
@@ -420,7 +447,7 @@ class CaptureSession:
         self.on_log = on_log or (lambda _m: None)
         self.proc: subprocess.Popen[bytes] | None = None
         self.audio: AudioRecorder | None = None
-        self.video_tmp = cfg.output.with_suffix(".video.tmp.mkv")
+        self.video_tmp = cfg.output.with_suffix(".video.tmp.ivf")
         self.audio_tmp = cfg.output.with_suffix(".audio.tmp.wav")
         self._stderr: list[str] = []
         self._err_thread: threading.Thread | None = None
@@ -442,11 +469,14 @@ class CaptureSession:
         self._win_state: str | None = None
 
     def start(self) -> None:
-        if not self.hw.has_libvvenc:
-            raise RecorderError(self.hw.vvenc_skip_reason or "libvvenc is not available")
-        if not getattr(self.hw, "has_libopus", False):
+        if not self.hw.has_av2:
             raise RecorderError(
-                "FFmpeg has no libopus. Install the Gyan.FFmpeg *full* build via run.cmd."
+                self.hw.av2_skip_reason or "libavm-av2 (AV2) encoder is not available"
+            )
+        if not self.hw.has_xhe_aac:
+            raise RecorderError(
+                self.hw.xhe_aac_skip_reason
+                or "FFmpeg has no libfdk_xhe_aac (xHE-AAC) encoder"
             )
 
         self.cfg.output.parent.mkdir(parents=True, exist_ok=True)
@@ -455,7 +485,6 @@ class CaptureSession:
                 p.unlink()
 
         fps = max(1, min(240, int(self.cfg.fps)))
-        flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
         preset, _height = resolve_video_preset(self.cfg.video_preset)
         self.cfg.video_preset = preset
@@ -495,14 +524,14 @@ class CaptureSession:
             wav_path=self.audio_tmp,
             microphone=self.cfg.microphone,
             loopback=self.cfg.loopback,
-            sample_rate=snap_opus_rate(self.cfg.sample_rate),
+            sample_rate=snap_audio_rate(self.cfg.sample_rate),
         )
         self.audio.start()
         self.on_log(
-            f"Audio: {self.cfg.audio_mode} (WASAPI) -> Opus {self.cfg.audio_kbps} kb/s "
-            f"{snap_opus_rate(self.cfg.sample_rate)} Hz | "
-            f"video {self.cfg.video_preset} {self._frame_w}x{self._frame_h} "
-            f"quality {self.cfg.video_quality} (QP {quality_to_qp(self.cfg.video_quality)})"
+            f"Audio: {self.cfg.audio_mode} -> xHE-AAC {self.cfg.audio_kbps} kb/s "
+            f"{snap_audio_rate(self.cfg.sample_rate)} Hz | "
+            f"video AV2 {self.cfg.video_preset} {self._frame_w}x{self._frame_h} "
+            f"quality {self.cfg.video_quality} (CRF {quality_to_crf(self.cfg.video_quality)})"
         )
 
         self.proc = subprocess.Popen(
@@ -511,7 +540,6 @@ class CaptureSession:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             bufsize=0,
-            creationflags=flags,
         )
         self.started_at = time.time()
         self._paused_total = 0.0
@@ -664,7 +692,7 @@ class CaptureSession:
                     self.proc.stdin.close()
             except (BrokenPipeError, OSError):
                 pass
-            self.on_log("Finishing H.266 encode (this can take a minute)...")
+            self.on_log("Finishing AV2 encode (this can take a minute)...")
             try:
                 self.proc.wait(timeout=180)
             except subprocess.TimeoutExpired:
@@ -689,23 +717,55 @@ class CaptureSession:
             tail = "\n".join(self._stderr[-20:])
             raise RecorderError(f"No video was written.\n{tail}")
 
-        def _save_video_only(reason: str) -> Path:
+        def _keep_bitstream(reason: str) -> Path:
+            """Keep the AV2 elementary stream that ffmpeg already wrote."""
             self.on_log(reason)
-            packed = remux_video_mp4(self.hw, self.video_tmp, self.cfg.output)
-            if packed.returncode != 0:
+            packed = remux_video_mkv(self.hw, self.video_tmp, self.cfg.output)
+            if packed.returncode == 0 and self.cfg.output.is_file():
+                self.video_tmp.unlink(missing_ok=True)
+                self.audio_tmp.unlink(missing_ok=True)
+                self.on_log(f"Wrote {self.cfg.output} (video only)")
+                return self.cfg.output
+            raw = self.cfg.output.with_suffix(".ivf")
+            try:
+                raw.unlink(missing_ok=True)
+                self.video_tmp.replace(raw)
+            except OSError as exc:
                 raise RecorderError(
-                    f"{reason}\nCould not write MP4:\n{packed.stderr}"
+                    f"{reason}\nCould not keep the AV2 bitstream: {exc}"
                 )
-            self.video_tmp.unlink(missing_ok=True)
             self.audio_tmp.unlink(missing_ok=True)
-            self.on_log(f"Wrote {self.cfg.output} (video only)")
-            return self.cfg.output
+            self.on_log(f"Kept AV2 bitstream: {raw}")
+            return raw
+
+        def _save_audio_only(reason: str) -> None:
+            if not self.audio_tmp.is_file() or self.audio_tmp.stat().st_size < 128:
+                return
+            side = self.cfg.output.with_suffix(".m4a")
+            enc = build_audio_cmd(
+                self.hw, self.audio_tmp, side, self.cfg.audio_kbps, self.cfg.sample_rate
+            )
+            self.on_log("Audio: " + " ".join(enc))
+            proc = subprocess.run(
+                enc,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode != 0:
+                self.on_log(proc.stderr.strip() or "xHE-AAC encode failed")
+                return
+            self.audio_tmp.unlink(missing_ok=True)
+            self.on_log(f"Wrote {side} (xHE-AAC on its own) — {reason}")
 
         if audio_err:
-            return _save_video_only(f"Audio warning: {audio_err} — saving video only")
+            return _keep_bitstream(
+                f"Audio warning: {audio_err} — keeping the AV2 bitstream"
+            )
 
         if not self.audio_tmp.is_file() or self.audio_tmp.stat().st_size < 128:
-            return _save_video_only("Audio file empty — saving video only")
+            return _keep_bitstream("Audio file empty — keeping the AV2 bitstream")
 
         mux = build_mux_cmd(
             self.hw,
@@ -717,25 +777,25 @@ class CaptureSession:
             comment=(
                 f"{self.cfg.fps} fps, {self.cfg.video_preset} "
                 f"({self._frame_w}x{self._frame_h}), quality {self.cfg.video_quality} "
-                f"(QP {quality_to_qp(self.cfg.video_quality)}), "
-                f"audio {self.cfg.audio_kbps} kb/s, "
-                f"{snap_opus_rate(self.cfg.sample_rate) // 1000} kHz Opus"
+                f"(CRF {quality_to_crf(self.cfg.video_quality)}), "
+                f"audio {self.cfg.audio_kbps} kb/s xHE-AAC, "
+                f"{snap_audio_rate(self.cfg.sample_rate) // 1000} kHz"
             ),
         )
         self.on_log("Mux: " + " ".join(mux))
-        flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
         mux_proc = subprocess.run(
             mux,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=flags,
         )
         if mux_proc.returncode != 0:
             self.on_log(mux_proc.stderr.strip() or "mux failed")
-            return _save_video_only(
-                "Audio mux failed — writing video-only MP4 from the temp MKV."
+            _save_audio_only("Matroska could not carry the AV2 video with it")
+            return _keep_bitstream(
+                f"{self.cfg.output.suffix} cannot carry AV2 yet — the AV2 "
+                "bitstream and the xHE-AAC audio were written separately"
             )
 
         self.video_tmp.unlink(missing_ok=True)
