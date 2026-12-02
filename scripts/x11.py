@@ -80,6 +80,18 @@ class XImage(ctypes.Structure):
     ]
 
 
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
 def _load_x11() -> ctypes.CDLL:
     name = ctypes.util.find_library("X11") or "libX11.so.6"
     try:
@@ -168,6 +180,10 @@ xlib.XGetImage.argtypes = [
 xlib.XGetImage.restype = ctypes.POINTER(XImage)
 xlib.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
 xlib.XDestroyImage.restype = ctypes.c_int
+xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+xlib.XSync.restype = ctypes.c_int
+xlib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+xlib.XSetErrorHandler.restype = ctypes.c_void_p
 xlib.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 xlib.XStringToKeysym.argtypes = [ctypes.c_char_p]
 xlib.XStringToKeysym.restype = ctypes.c_ulong
@@ -181,6 +197,29 @@ xlib.XDefaultScreen.restype = ctypes.c_int
 _LOCK = threading.RLock()
 _DPY: int | None = None
 _ATOMS: dict[str, Atom] = {}
+_LAST_X_ERROR = 0
+_ERROR_HANDLER_SET = False
+_ALLPLANES = ctypes.c_ulong(~0).value
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+def _quiet_x_error(_dpy, event) -> int:  # noqa: ANN001
+    """Swallow X errors (BadMatch from XGetImage) so the default handler
+    does not dump to stderr and abort the request stream."""
+    global _LAST_X_ERROR
+    try:
+        _LAST_X_ERROR = int(event.contents.error_code)
+    except Exception:
+        _LAST_X_ERROR = -1
+    return 0
+
+
+def _install_x_error_handler() -> None:
+    global _ERROR_HANDLER_SET
+    if _ERROR_HANDLER_SET:
+        return
+    xlib.XSetErrorHandler(_quiet_x_error)
+    _ERROR_HANDLER_SET = True
 
 
 def _display() -> int:
@@ -200,8 +239,19 @@ def _display() -> int:
             raise RuntimeError(
                 f"Cannot open X display {os.environ.get('DISPLAY')!r}."
             )
+        _install_x_error_handler()
         _DPY = int(dpy)
         return _DPY
+
+
+def _screen_size() -> tuple[int, int]:
+    with _LOCK:
+        dpy = _display()
+        screen = xlib.XDefaultScreen(dpy)
+        return (
+            int(xlib.XDisplayWidth(dpy, screen)),
+            int(xlib.XDisplayHeight(dpy, screen)),
+        )
 
 
 def _atom(name: str) -> Atom:
@@ -403,39 +453,43 @@ class WindowRestore:
 
 def _info_from_window(window: int) -> WindowInfo | None:
     attrs = _attr(window)
-    if attrs is None or attrs.override_redirect:
+    if attrs is None:
+        return None
+    # Tiny / empty drawables are not useful capture targets.
+    if attrs.width < 2 or attrs.height < 2:
         return None
     pid = _pid(window)
     if pid and pid == os.getpid():
         return None
     exe = _exe(pid)
     title = _title(window)
+    class_name = _class_name(window)
     states = _state_atoms(window)
     x, y = _root_xy(window)
     minimized = attrs.map_state != IS_VIEWABLE or "hidden" in states
-    if not title and not exe:
+    # Keep windows that have any identifying string; skip nameless override-redirect
+    # tooltips/menus that clutter the picker.
+    if not title and not exe and not class_name:
+        return None
+    if attrs.override_redirect and not title and not exe:
         return None
     return WindowInfo(
         hwnd=window,
-        title=title or f"{exe or 'window'} 0x{window:x}",
+        title=title or class_name or f"{exe or 'window'} 0x{window:x}",
         pid=pid,
-        exe=exe,
+        exe=exe or class_name,
         x=x,
         y=y,
         width=attrs.width,
         height=attrs.height,
-        class_name=_class_name(window),
+        class_name=class_name,
         minimized=minimized,
         maximized="max_v" in states and "max_h" in states,
     )
 
 
 def _virtual_screen() -> WindowInfo:
-    with _LOCK:
-        dpy = _display()
-        screen = xlib.XDefaultScreen(dpy)
-        w = int(xlib.XDisplayWidth(dpy, screen))
-        h = int(xlib.XDisplayHeight(dpy, screen))
+    w, h = _screen_size()
     return WindowInfo(
         hwnd=0,
         title="Entire screen",
@@ -449,24 +503,18 @@ def _virtual_screen() -> WindowInfo:
     )
 
 
-def _client_list_ids() -> list[int]:
-    """EWMH client windows (top→bottom). Falls back to root XQueryTree kids."""
-    # Prefer stacking order; plain CLIENT_LIST is mapping order.
-    for atom_name in ("_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"):
-        raw = _prop(_root(), atom_name)
-        if not raw:
-            continue
-        # Property format 32 is stored as an array of C longs (8 bytes on LP64).
-        step = ctypes.sizeof(ctypes.c_long)
-        if len(raw) < step:
-            continue
-        ids = [int.from_bytes(raw[i : i + step], "little") & 0xFFFFFFFF for i in range(0, len(raw) - step + 1, step)]
-        # STACKING is bottom→top; reverse for picker (front first).
-        if atom_name.endswith("STACKING"):
-            ids.reverse()
-        if ids:
-            return ids
+def _parse_window_ids(raw: bytes) -> list[int]:
+    # Property format 32 is stored as an array of C longs (8 bytes on LP64).
+    step = ctypes.sizeof(ctypes.c_long)
+    if len(raw) < step:
+        return []
+    return [
+        int.from_bytes(raw[i : i + step], "little") & 0xFFFFFFFF
+        for i in range(0, len(raw) - step + 1, step)
+    ]
 
+
+def _query_tree_ids(parent: int) -> list[int]:
     with _LOCK:
         dpy = _display()
         root_return = Window(0)
@@ -475,7 +523,7 @@ def _client_list_ids() -> list[int]:
         count = ctypes.c_uint(0)
         ok = xlib.XQueryTree(
             dpy,
-            _root(),
+            parent,
             ctypes.byref(root_return),
             ctypes.byref(parent_return),
             ctypes.byref(children),
@@ -484,21 +532,47 @@ def _client_list_ids() -> list[int]:
         if not ok:
             return []
         try:
-            ids = [int(children[i]) for i in range(int(count.value))]
+            return [int(children[i]) for i in range(int(count.value))]
         finally:
             if children:
                 xlib.XFree(children)
-    ids.reverse()
-    return ids
+
+
+def _client_list_ids() -> list[int]:
+    """EWMH client windows (front→back), then root children as a fallback."""
+    ids: list[int] = []
+    for atom_name in ("_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"):
+        raw = _prop(_root(), atom_name)
+        if not raw:
+            continue
+        ids = _parse_window_ids(raw)
+        if atom_name.endswith("STACKING"):
+            ids.reverse()  # STACKING is bottom→top
+        if ids:
+            break
+    if not ids:
+        ids = list(reversed(_query_tree_ids(_root())))
+    # De-dupe while keeping order.
+    seen: set[int] = set()
+    out: list[int] = []
+    for wid in ids:
+        if wid in seen or wid == 0:
+            continue
+        seen.add(wid)
+        out.append(wid)
+    return out
 
 
 def list_windows() -> list[WindowInfo]:
     """Screen-share order: Entire screen first, then windows front to back."""
     found: list[WindowInfo] = []
+    seen: set[int] = set()
     for window in _client_list_ids():
         info = _info_from_window(window)
-        if info is not None:
-            found.append(info)
+        if info is None or info.hwnd in seen:
+            continue
+        seen.add(info.hwnd)
+        found.append(info)
     return [_virtual_screen()] + found
 
 
@@ -565,9 +639,25 @@ def grab_source_rect(hwnd: int) -> tuple[int, int, int, int]:
 
 
 def _read_image(dpy: int, drawable: int, x: int, y: int, w: int, h: int) -> np.ndarray | None:
-    """XGetImage -> BGRA uint8 array (h, w, 4)."""
+    """XGetImage -> BGRA uint8 array (h, w, 4). Never raises on BadMatch."""
+    global _LAST_X_ERROR
+    if w < 1 or h < 1:
+        return None
     with _LOCK:
-        image = xlib.XGetImage(dpy, drawable, int(x), int(y), int(w), int(h), ctypes.c_ulong(~0).value, Z_PIXMAP)
+        _install_x_error_handler()
+        _LAST_X_ERROR = 0
+        image = xlib.XGetImage(
+            dpy,
+            drawable,
+            int(x),
+            int(y),
+            int(w),
+            int(h),
+            _ALLPLANES,
+            Z_PIXMAP,
+        )
+        # Flush so a BadMatch is delivered to our handler instead of later stderr spam.
+        xlib.XSync(dpy, 0)
         if not image:
             return None
         try:
@@ -603,6 +693,28 @@ def _read_image(dpy: int, drawable: int, x: int, y: int, w: int, h: int) -> np.n
     return arr
 
 
+def _clip_root_rect(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int] | None:
+    """Clip a root-relative rectangle to the visible screen; None if empty."""
+    sw, sh = _screen_size()
+    x0 = max(0, int(x))
+    y0 = max(0, int(y))
+    x1 = min(sw, int(x) + int(w))
+    y1 = min(sh, int(y) + int(h))
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 2 or ch < 2:
+        return None
+    return x0, y0, cw - (cw % 2), ch - (ch % 2)
+
+
+def _grab_root_bgra(x: int, y: int, w: int, h: int) -> np.ndarray | None:
+    clipped = _clip_root_rect(x, y, w, h)
+    if clipped is None:
+        return None
+    cx, cy, cw, ch = clipped
+    return _read_image(_display(), _root(), cx, cy, cw, ch)
+
+
 def _resize(arr: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
     """Bilinear resize of an (h, w, 4) BGRA frame."""
     src_h, src_w = arr.shape[:2]
@@ -634,15 +746,34 @@ def _fit_rect(src_w: int, src_h: int, dst_w: int, dst_h: int) -> tuple[int, int,
 
 
 def grab_hwnd_bgra(hwnd: int, out_w: int, out_h: int, *, letterbox: bool = False) -> bytes:
-    """One BGRA frame of out_w x out_h from the window's own contents."""
+    """One BGRA frame of out_w x out_h.
+
+    Prefer a root-window crop of the window's on-screen rectangle. Compositing
+    WMs (and many VMware/guest setups) reject XGetImage on the client window
+    itself with BadMatch; the root crop is what the user actually sees.
+    """
     attrs = _attr(hwnd)
     if attrs is None:
         raise RuntimeError("Window closed during capture")
-    src_w = max(2, attrs.width - (attrs.width % 2))
-    src_h = max(2, attrs.height - (attrs.height % 2))
-    frame = _read_image(_display(), hwnd, 0, 0, src_w, src_h)
+    rx, ry = _root_xy(hwnd)
+    src_w = int(attrs.width)
+    src_h = int(attrs.height)
+
+    # 1) Root crop (compositor output — reliable on host desktops).
+    frame = _grab_root_bgra(rx, ry, src_w, src_h)
+
+    # 2) Direct window grab as a fallback (non-composited / simple WMs).
     if frame is None:
-        raise RuntimeError("X11 refused the window image (window hidden or unmapped)")
+        grab_w = src_w - (src_w % 2)
+        grab_h = src_h - (src_h % 2)
+        if grab_w >= 2 and grab_h >= 2:
+            frame = _read_image(_display(), hwnd, 0, 0, grab_w, grab_h)
+
+    if frame is None:
+        raise RuntimeError(
+            "X11 could not read that window (BadMatch / hidden / off-screen). "
+            "Try 'Entire screen', or run on the host X session (DISPLAY=:0)."
+        )
     if frame.shape[0] != out_h or frame.shape[1] != out_w or letterbox:
         if letterbox:
             canvas = np.zeros((out_h, out_w, 4), dtype=np.uint8)
@@ -654,9 +785,7 @@ def grab_hwnd_bgra(hwnd: int, out_w: int, out_h: int, *, letterbox: bool = False
 
 
 def grab_screen_bgra(x: int, y: int, src_w: int, src_h: int, out_w: int, out_h: int) -> bytes:
-    src_w = max(2, src_w - (src_w % 2))
-    src_h = max(2, src_h - (src_h % 2))
-    frame = _read_image(_display(), _root(), x, y, src_w, src_h)
+    frame = _grab_root_bgra(x, y, src_w, src_h)
     if frame is None:
         return b"\x00" * (out_w * out_h * 4)
     return np.ascontiguousarray(_resize(frame, out_w, out_h)).tobytes()
