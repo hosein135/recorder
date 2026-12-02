@@ -290,7 +290,18 @@ def _prop(window: int, name: str, req_type: Atom = 0) -> bytes | None:
         if status != 0 or not data.value:
             return None
         try:
-            size = int(nitems.value) * (int(actual_format.value) // 8 or 1)
+            # Format 32 is an array of C longs (8 bytes on LP64), not 4-byte ints.
+            # Using nitems*4 truncates _NET_CLIENT_LIST and every window id is garbage.
+            fmt = int(actual_format.value)
+            n = int(nitems.value)
+            if fmt == 32:
+                size = n * ctypes.sizeof(ctypes.c_long)
+            elif fmt == 16:
+                size = n * 2
+            else:
+                size = n * max(1, fmt // 8)
+            if size <= 0:
+                return None
             return ctypes.string_at(data.value, size)
         finally:
             xlib.XFree(data)
@@ -563,15 +574,38 @@ def _client_list_ids() -> list[int]:
     return out
 
 
-def list_windows() -> list[WindowInfo]:
-    """Screen-share order: Entire screen first, then windows front to back."""
-    found: list[WindowInfo] = []
-    seen: set[int] = set()
-    for window in _client_list_ids():
-        info = _info_from_window(window)
-        if info is None or info.hwnd in seen:
+def _walk_tree(parent: int, acc: list[int], seen: set[int], depth: int = 0) -> None:
+    """Every descendant that looks like an application window."""
+    if depth > 6:
+        return
+    for child in _query_tree_ids(parent):
+        if child in seen or child == 0:
             continue
-        seen.add(info.hwnd)
+        seen.add(child)
+        info = _info_from_window(child)
+        if info is not None:
+            acc.append(child)
+        _walk_tree(child, acc, seen, depth + 1)
+
+
+def list_windows() -> list[WindowInfo]:
+    """Screen-share order: Entire screen first, then windows front to back.
+
+    EWMH client list first (what the window manager considers top-level apps),
+    then a full X tree walk so a host WM that omits _NET_CLIENT_LIST still shows
+    its windows.
+    """
+    found: list[WindowInfo] = []
+    seen_info: set[int] = set()
+    ordered = _client_list_ids()
+    walked: list[int] = []
+    walk_seen: set[int] = set(ordered)
+    _walk_tree(_root(), walked, walk_seen)
+    for window in ordered + walked:
+        info = _info_from_window(window)
+        if info is None or info.hwnd in seen_info:
+            continue
+        seen_info.add(info.hwnd)
         found.append(info)
     return [_virtual_screen()] + found
 

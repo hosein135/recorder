@@ -96,7 +96,9 @@
         ''
           set -eu
           export FFMPEG="${rp.ffmpeg-av2}/bin/ffmpeg"
-          export PATH="${rp.ffmpeg-av2}/bin:$PATH"
+          export RECORDER_FFPLAY="${rp.ffmpeg-av2}/bin/ffplay"
+          export RECORDER_FILE_MANAGER="${pkgs.pcmanfm}/bin/pcmanfm"
+          export PATH="${rp.ffmpeg-av2}/bin:${pkgs.pcmanfm}/bin:$PATH"
           export LD_LIBRARY_PATH="${ld}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           ${body}
         '';
@@ -164,7 +166,9 @@
             };
             shellHook = ''
               export FFMPEG="${rp.ffmpeg-av2}/bin/ffmpeg"
-              export PATH="${rp.ffmpeg-av2}/bin:$PATH"
+              export RECORDER_FFPLAY="${rp.ffmpeg-av2}/bin/ffplay"
+              export RECORDER_FILE_MANAGER="${pkgs.pcmanfm}/bin/pcmanfm"
+              export PATH="${rp.ffmpeg-av2}/bin:${pkgs.pcmanfm}/bin:$PATH"
               if [ -z "''${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
                 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
               fi
@@ -178,6 +182,8 @@
               echo "  DISPLAY=''${DISPLAY:-unset}"
               echo "  XDG_RUNTIME_DIR=''${XDG_RUNTIME_DIR:-unset}"
               echo "  PULSE_SERVER=''${PULSE_SERVER:-unset}"
+              echo "  player=$RECORDER_FFPLAY"
+              echo "  files=$RECORDER_FILE_MANAGER"
               echo ""
               echo "Playback: ./run.sh --play recordings/<file>"
               echo "Folders : ./run.sh --files"

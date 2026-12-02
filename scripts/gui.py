@@ -1181,7 +1181,7 @@ class RecorderApp(tk.Tk):
         rec_scroll.pack(side="right", fill="y", padx=(6, 0))
         self.rec_info = ttk.Label(self.recs_tab, text="", style="Muted.TLabel")
         self.rec_info.pack(fill="x", padx=12, pady=(0, 10))
-        self.rec_list.bind("<Double-Button-1>", self._on_recording_click)
+        self.rec_list.bind("<ButtonRelease-1>", self._on_recording_click)
         self.rec_list.bind("<Return>", self._on_recording_enter)
         self.rec_list.bind("<<TreeviewSelect>>", lambda _e: self._sync_play_btn())
         self.rec_list.tag_configure("odd", background=PANEL)
@@ -2234,7 +2234,7 @@ class RecorderApp(tk.Tk):
             return
         try:
             play_recording(path)
-            self._log(f"Playing: {path.name}")
+            self._log(f"Playing with Nix ffplay: {path.name}")
         except Exception as exc:
             messagebox.showerror("Playback", str(exc))
 

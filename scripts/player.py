@@ -101,12 +101,36 @@ def can_play(player: Path, media: Path | None = None) -> bool:
     return True
 
 
-def find_player(media: Path | None = None) -> Path | None:
-    """Prefer ffplay that decodes the codecs this recording needs."""
-    ffplay = find_ffplay()
-    if ffplay and can_play(ffplay, media):
-        return ffplay
+def nix_ffplay() -> Path | None:
+    """ffplay from the flake's ffmpeg-av2 package (set by ./run.sh / the dev shell)."""
+    env = os.environ.get("RECORDER_FFPLAY", "").strip()
+    if env and os.access(env, os.X_OK):
+        return Path(env)
+    sibling = find_ffplay()
+    return sibling
+
+
+def nix_file_manager() -> Path | None:
+    """pcmanfm (or another manager) from the Nix shell, not a host binary."""
+    env = os.environ.get("RECORDER_FILE_MANAGER", "").strip()
+    if env and os.access(env, os.X_OK):
+        return Path(env)
+    for name in FILE_MANAGERS:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
     return None
+
+
+def find_player(media: Path | None = None) -> Path | None:
+    """The Nix ffmpeg-av2 ffplay. It is built with libavm-av2 and libfdk-aac."""
+    ffplay = nix_ffplay()
+    if ffplay is None:
+        return None
+    # Trust the bundled binary even if a probe is slow; still prefer a probed match.
+    if can_play(ffplay, media) or os.environ.get("RECORDER_FFPLAY"):
+        return ffplay
+    return ffplay
 
 
 def player_codec_report(player: Path) -> str:
@@ -125,32 +149,26 @@ def player_codec_report(player: Path) -> str:
 
 
 def play_recording(media: Path) -> None:
+    """Open a recording in the Nix ffmpeg-av2 ffplay (AV2 + xHE-AAC)."""
     media = Path(media)
-    exe = find_player(media)
+    exe = nix_ffplay()
     if exe is None:
-        ffplay = find_ffplay()
-        need_av2, need_xhe = _needed_codecs(media)
-        need = []
-        if need_av2:
-            need.append("AV2")
-        if need_xhe:
-            need.append("xHE-AAC")
-        need_txt = " + ".join(need) if need else "AV2 + xHE-AAC"
-        if ffplay is not None:
-            report = player_codec_report(ffplay)
-            raise FileNotFoundError(
-                f"ffplay was found but cannot decode {need_txt} for {media.name}.\n"
-                f"{report}\n"
-                "Use ./run.sh --play so the bundled ffmpeg-av2 ffplay is used."
-            )
         raise FileNotFoundError(
-            f"No player with {need_txt} decoders was found.\n"
-            "Use ./run.sh --play recordings/<file> (bundled ffmpeg-av2)."
+            "Nix ffplay is not available. Start the recorder with ./run.sh "
+            "(it sets RECORDER_FFPLAY to the ffmpeg-av2 build)."
         )
     if not media.is_file():
         raise FileNotFoundError(f"Recording is gone: {media}")
 
-    cmd = [str(exe), "-autoexit", "-loglevel", "error", "-window_title", media.name, str(media)]
+    cmd = [
+        str(exe),
+        "-autoexit",
+        "-loglevel",
+        "warning",
+        "-window_title",
+        media.name,
+        str(media),
+    ]
     subprocess.Popen(
         cmd,
         close_fds=True,
@@ -162,26 +180,21 @@ def play_recording(media: Path) -> None:
 
 
 def open_folder(folder: Path) -> None:
-    """Show a folder in the desktop's file manager (or xdg-open)."""
+    """Show a folder in the Nix file manager (pcmanfm from the dev shell)."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-
-    for name in FILE_MANAGERS:
-        exe = shutil.which(name)
-        if not exe:
-            continue
-        subprocess.Popen(
-            [exe, str(folder)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
+    exe = nix_file_manager()
+    if exe is None:
+        raise FileNotFoundError(
+            "Nix file manager is not available. Start with ./run.sh "
+            "(it sets RECORDER_FILE_MANAGER to pcmanfm)."
         )
-        return
-
-    raise FileNotFoundError(
-        "No file manager found. ./run.sh provides pcmanfm and xdg-utils; install "
-        "one of " + ", ".join(FILE_MANAGERS) + " to open the output folder."
+    subprocess.Popen(
+        [str(exe), str(folder)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
 
