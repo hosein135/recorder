@@ -153,6 +153,7 @@
               pkgs.pcmanfm
               pkgs.xdg-utils
               pkgs.pciutils
+              pkgs.pulseaudio # pactl: host Pulse/PipeWire diagnostics
               pkgs.xorg.xauth
               pkgs.xorg.xset
             ];
@@ -164,10 +165,19 @@
             shellHook = ''
               export FFMPEG="${rp.ffmpeg-av2}/bin/ffmpeg"
               export PATH="${rp.ffmpeg-av2}/bin:$PATH"
+              if [ -z "''${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+                export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+              fi
+              if [ -z "''${PULSE_SERVER:-}" ] && [ -n "''${XDG_RUNTIME_DIR:-}" ] \
+                  && [ -S "''${XDG_RUNTIME_DIR}/pulse/native" ]; then
+                export PULSE_SERVER="unix:''${XDG_RUNTIME_DIR}/pulse/native"
+              fi
               echo "recorder shell ready."
               echo "  python: $(python3 --version 2>&1)"
               echo "  FFMPEG=$FFMPEG"
               echo "  DISPLAY=''${DISPLAY:-unset}"
+              echo "  XDG_RUNTIME_DIR=''${XDG_RUNTIME_DIR:-unset}"
+              echo "  PULSE_SERVER=''${PULSE_SERVER:-unset}"
               echo ""
               echo "Playback: ./run.sh --play recordings/<file>"
               echo "Folders : ./run.sh --files"

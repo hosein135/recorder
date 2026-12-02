@@ -276,9 +276,11 @@ def _class_name(window: int) -> str:
 
 def _pid(window: int) -> int:
     raw = _prop(window, "_NET_WM_PID", XA_CARDINAL)
-    if not raw or len(raw) < 4:
+    # Format-32 properties are stored as C longs (8 bytes on LP64).
+    step = ctypes.sizeof(ctypes.c_long)
+    if not raw or len(raw) < step:
         return 0
-    return int.from_bytes(raw[:4], "little")
+    return int.from_bytes(raw[:step], "little") & 0xFFFFFFFF
 
 
 def _exe(pid: int) -> str:
@@ -447,9 +449,24 @@ def _virtual_screen() -> WindowInfo:
     )
 
 
-def list_windows() -> list[WindowInfo]:
-    """Screen-share order: Entire screen first, then windows front to back."""
-    found: list[WindowInfo] = []
+def _client_list_ids() -> list[int]:
+    """EWMH client windows (top→bottom). Falls back to root XQueryTree kids."""
+    # Prefer stacking order; plain CLIENT_LIST is mapping order.
+    for atom_name in ("_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"):
+        raw = _prop(_root(), atom_name)
+        if not raw:
+            continue
+        # Property format 32 is stored as an array of C longs (8 bytes on LP64).
+        step = ctypes.sizeof(ctypes.c_long)
+        if len(raw) < step:
+            continue
+        ids = [int.from_bytes(raw[i : i + step], "little") & 0xFFFFFFFF for i in range(0, len(raw) - step + 1, step)]
+        # STACKING is bottom→top; reverse for picker (front first).
+        if atom_name.endswith("STACKING"):
+            ids.reverse()
+        if ids:
+            return ids
+
     with _LOCK:
         dpy = _display()
         root_return = Window(0)
@@ -465,14 +482,20 @@ def list_windows() -> list[WindowInfo]:
             ctypes.byref(count),
         )
         if not ok:
-            return [_virtual_screen()]
+            return []
         try:
-            # XQueryTree returns bottom-to-top; the picker shows top-first.
             ids = [int(children[i]) for i in range(int(count.value))]
         finally:
             if children:
                 xlib.XFree(children)
-    for window in reversed(ids):
+    ids.reverse()
+    return ids
+
+
+def list_windows() -> list[WindowInfo]:
+    """Screen-share order: Entire screen first, then windows front to back."""
+    found: list[WindowInfo] = []
+    for window in _client_list_ids():
         info = _info_from_window(window)
         if info is not None:
             found.append(info)

@@ -21,7 +21,14 @@ if str(_SCRIPTS) not in sys.path:
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
-from audio import AudioDevice, default_loopback, default_microphone, list_loopbacks, list_microphones
+from audio import (
+    AudioDevice,
+    default_loopback,
+    default_microphone,
+    list_loopbacks,
+    list_microphones,
+    pulse_status,
+)
 from capture import (
     AUDIO_KBPS_MAX,
     AUDIO_KBPS_MIN,
@@ -1927,6 +1934,14 @@ class RecorderApp(tk.Tk):
             self.loop_var.set(dl.label())
         elif self.loopbacks:
             self.loop_var.set(self.loopbacks[0].label())
+        self._log(
+            f"Audio: {len(self.mics)} mic(s), {len(self.loopbacks)} loopback(s) — {pulse_status()}"
+        )
+        if not self.mics and not self.loopbacks:
+            self._log(
+                "No Pulse/PipeWire sources visible. ./run.sh bridges XDG_RUNTIME_DIR; "
+                "confirm pipewire-pulse or pulseaudio is running on the host."
+            )
         self._audio_changed()
 
     def _audio_changed(self) -> None:
@@ -2034,7 +2049,8 @@ class RecorderApp(tk.Tk):
         if mode in ("internal", "both") and loop is None:
             messagebox.showerror(
                 "Recorder",
-                "No loopback device. Internal (speaker) audio cannot be captured on this machine.",
+                "No loopback device. Internal (speaker) audio needs a Pulse/PipeWire "
+                f"monitor source. ({pulse_status()})",
             )
             return
 

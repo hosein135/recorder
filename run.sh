@@ -117,14 +117,27 @@ main() {
     recorder_ensure_nix || exit 1
     recorder_enable_flakes
     recorder_check_tack_lock || exit 1
+    recorder_bridge_host_session
     command -v nix >/dev/null 2>&1 || { error "nix is still not on PATH."; exit 1; }
     info "Nix $(nix --version 2>/dev/null | awk '{print $3}')"
     info "nixpkgs pinned by tack (.tack/pins.lock.json)"
 
+    # Pass host session sockets into nix develop without wiping its PATH.
+    # (A plain `env PATH=...` replaced the Nix python/soundcard PATH with the host's.)
+    local -a pass_env=(
+        "FFMPEG=${FFMPEG:-}"
+        "DISPLAY=${DISPLAY:-}"
+        "XAUTHORITY=${XAUTHORITY:-}"
+        "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"
+        "PULSE_SERVER=${PULSE_SERVER:-}"
+        "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-}"
+        "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"
+    )
+
     case "${MODE}" in
         shell)
             step "Entering the recorder Nix shell (exit to leave) ..."
-            exec_nix develop "${SCRIPT_DIR}" --command "${SHELL:-bash}"
+            exec_nix develop "${SCRIPT_DIR}" --command env "${pass_env[@]}" "${SHELL:-bash}"
             ;;
         files)
             step "Opening the recordings folder in pcmanfm ..."
@@ -136,22 +149,25 @@ main() {
                 exit 2
             fi
             ensure_ffmpeg_env || exit 1
+            pass_env[0]="FFMPEG=${FFMPEG}"
             step "Playing: ${MODE_ARGS[*]}"
             exec_nix run "${SCRIPT_DIR}#player" -- "${MODE_ARGS[@]}"
             ;;
         check)
             ensure_ffmpeg_env || exit 1
+            pass_env[0]="FFMPEG=${FFMPEG}"
             step "Hardware + encoder report ..."
             if [ -z "${DISPLAY:-}" ]; then
                 warn "No DISPLAY: the window list will be empty; encoders are still checked."
             fi
-            exec_nix develop "${SCRIPT_DIR}" --command env FFMPEG="${FFMPEG}" PATH="$(dirname "${FFMPEG}"):${PATH}" python3 scripts/hw_detect.py "${MODE_ARGS[@]}"
+            exec_nix develop "${SCRIPT_DIR}" --command env "${pass_env[@]}" python3 scripts/hw_detect.py "${MODE_ARGS[@]}"
             ;;
         *)
             check_display || exit 1
             ensure_ffmpeg_env || exit 1
+            pass_env[0]="FFMPEG=${FFMPEG}"
             step "Starting the recorder in the Nix shell ..."
-            exec_nix develop "${SCRIPT_DIR}" --command env FFMPEG="${FFMPEG}" PATH="$(dirname "${FFMPEG}"):${PATH}" python3 scripts/gui.py "${MODE_ARGS[@]}"
+            exec_nix develop "${SCRIPT_DIR}" --command env "${pass_env[@]}" python3 scripts/gui.py "${MODE_ARGS[@]}"
             ;;
     esac
 }

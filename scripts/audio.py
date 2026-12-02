@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Loopback (internal) + microphone capture via SoundCard, then xHE-AAC muxed.
 
-SoundCard talks to PulseAudio/PipeWire on Linux. FFmpeg has no portable
-loopback demuxer, so audio is captured here and muxed after the video encode
-stops.
+SoundCard talks to PulseAudio/PipeWire on Linux through libpulse. The Nix
+build supplies libpulse; the daemon socket lives on the host under
+XDG_RUNTIME_DIR (bridged by ./run.sh). FFmpeg has no portable loopback
+demuxer, so audio is captured here and muxed after the video encode stops.
 """
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import wave
@@ -39,49 +41,98 @@ class AudioDevice:
         return f"{self.name}  ({kind})"
 
 
+def pulse_status() -> str:
+    """One-line diagnosis of host Pulse/PipeWire visibility from this process."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    server = os.environ.get("PULSE_SERVER", "")
+    sock = ""
+    if runtime:
+        cand = os.path.join(runtime, "pulse", "native")
+        if os.path.exists(cand):
+            sock = cand
+    bits = [
+        f"XDG_RUNTIME_DIR={runtime or 'unset'}",
+        f"PULSE_SERVER={server or 'unset'}",
+        f"pulse_sock={sock or 'missing'}",
+    ]
+    return " | ".join(bits)
+
+
 def _require_soundcard() -> None:
     if sc is None:
         raise RuntimeError(
             "Python package 'soundcard' is missing (or its audio library did not "
             "load). Run ./run.sh, which enters the Nix shell that provides "
-            "python, soundcard and libpulse."
+            f"python, soundcard and libpulse. ({pulse_status()})"
         )
+
+
+def _is_loopback_mic(mic: object) -> bool:
+    if getattr(mic, "isloopback", False):
+        return True
+    mic_id = str(getattr(mic, "id", "")).lower()
+    name = str(getattr(mic, "name", "")).lower()
+    return ".monitor" in mic_id or name.endswith("monitor")
 
 
 def list_microphones() -> list[AudioDevice]:
     _require_soundcard()
+    try:
+        raw = list(sc.all_microphones(include_loopback=False))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot list microphones via Pulse/PipeWire: {exc}. ({pulse_status()})"
+        ) from exc
     out: list[AudioDevice] = []
-    for mic in sc.all_microphones(include_loopback=False):
+    for mic in raw:
+        if _is_loopback_mic(mic):
+            continue
         out.append(AudioDevice(id=str(mic.id), name=str(mic.name), is_loopback=False))
     return out
 
 
 def list_loopbacks() -> list[AudioDevice]:
     _require_soundcard()
+    try:
+        raw = list(sc.all_microphones(include_loopback=True))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot list loopback (monitor) sources via Pulse/PipeWire: {exc}. "
+            f"({pulse_status()})"
+        ) from exc
     out: list[AudioDevice] = []
-    for mic in sc.all_microphones(include_loopback=True):
-        if getattr(mic, "isloopback", False):
-            out.append(AudioDevice(id=str(mic.id), name=str(mic.name), is_loopback=True))
+    for mic in raw:
+        if not _is_loopback_mic(mic):
+            continue
+        out.append(AudioDevice(id=str(mic.id), name=str(mic.name), is_loopback=True))
     return out
 
 
 def default_microphone() -> AudioDevice | None:
     _require_soundcard()
-    mic = sc.default_microphone()
-    if mic is None:
-        return None
+    try:
+        mic = sc.default_microphone()
+    except Exception:
+        mic = None
+    if mic is None or _is_loopback_mic(mic):
+        mics = list_microphones()
+        return mics[0] if mics else None
     return AudioDevice(id=str(mic.id), name=str(mic.name), is_loopback=False)
 
 
 def default_loopback() -> AudioDevice | None:
     _require_soundcard()
-    speaker = sc.default_speaker()
+    speaker = None
+    try:
+        speaker = sc.default_speaker()
+    except Exception:
+        pass
     loopbacks = list_loopbacks()
     if speaker is not None:
         spk_id = str(speaker.id)
         spk_name = str(speaker.name)
         for lb in loopbacks:
-            if spk_id and spk_id in lb.id:
+            if spk_id and (spk_id in lb.id or lb.id.startswith(spk_id)):
                 return lb
             if spk_name and spk_name in lb.name:
                 return lb
@@ -164,12 +215,11 @@ class AudioRecorder:
             mic = self.microphone or (default_microphone() if use_mic else None)
             if use_internal and lb is None:
                 raise RuntimeError(
-                    "No loopback device for internal audio. The PulseAudio/"
-                    "PipeWire monitor source must exist (it does whenever a sink is "
-                    "playing)."
+                    "No loopback device for internal audio. Need a Pulse/PipeWire "
+                    f"monitor source. ({pulse_status()})"
                 )
             if use_mic and mic is None:
-                raise RuntimeError("No microphone found.")
+                raise RuntimeError(f"No microphone found. ({pulse_status()})")
 
             sources: list[AudioDevice] = []
             if use_internal and lb is not None:

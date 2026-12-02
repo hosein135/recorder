@@ -177,3 +177,49 @@ experimental-features = nix-command flakes
 warn-dirty = false
 "
 }
+
+# Point Nix-built clients (libpulse, libX11, Tk) at the host desktop session.
+# Without this, soundcard sees no mic/loopback and X may miss client windows
+# even though DISPLAY is set — the Pulse/PipeWire + D-Bus sockets live under
+# XDG_RUNTIME_DIR on the host, not inside the Nix store.
+recorder_bridge_host_session() {
+  local uid runtime pulse_sock bus
+  uid="$(id -u)"
+
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR}" ]; then
+    if [ -d "/run/user/${uid}" ]; then
+      export XDG_RUNTIME_DIR="/run/user/${uid}"
+    fi
+  fi
+  runtime="${XDG_RUNTIME_DIR:-}"
+
+  if [ -z "${XAUTHORITY:-}" ]; then
+    if [ -n "${runtime}" ] && [ -f "${runtime}/gdm/Xauthority" ]; then
+      export XAUTHORITY="${runtime}/gdm/Xauthority"
+    elif [ -f "${HOME}/.Xauthority" ]; then
+      export XAUTHORITY="${HOME}/.Xauthority"
+    fi
+  fi
+
+  if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X0 ]; then
+    export DISPLAY=:0
+  fi
+
+  if [ -n "${runtime}" ]; then
+    pulse_sock="${runtime}/pulse/native"
+    if [ -z "${PULSE_SERVER:-}" ] && [ -S "${pulse_sock}" ]; then
+      export PULSE_SERVER="unix:${pulse_sock}"
+    fi
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${runtime}/bus" ]; then
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime}/bus"
+    fi
+  fi
+
+  info "Session bridge: DISPLAY=${DISPLAY:-unset} XDG_RUNTIME_DIR=${runtime:-unset}"
+  if [ -n "${PULSE_SERVER:-}" ]; then
+    info "Pulse/PipeWire: PULSE_SERVER=${PULSE_SERVER}"
+  elif [ -n "${runtime}" ] && [ ! -S "${runtime}/pulse/native" ]; then
+    warn "No Pulse/PipeWire socket at ${runtime}/pulse/native"
+    warn "Start the desktop audio service (pipewire-pulse or pulseaudio), then retry."
+  fi
+}
