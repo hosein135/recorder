@@ -1089,7 +1089,7 @@ class RecorderApp(tk.Tk):
 
         ttk.Label(
             left,
-            text="You can see the selected window and minimize or maximize it — recording continues either way. F9 starts or stops.",
+            text="Host Linux apps come from the desktop session. Nix apps are the X11 ones. F9 starts or stops.",
             style="Hint.TLabel",
         ).pack(anchor="w", padx=10, pady=(0, 6))
 
@@ -1153,7 +1153,7 @@ class RecorderApp(tk.Tk):
         RoundButton(
             rec_bar, text="Open folder", icon="folderopen", command=self._open_recordings_folder, canvas_bg=BG
         ).pack(side="left", padx=(8, 0))
-        ttk.Label(rec_bar, text="Double-click or Enter to play", style="Hint.TLabel").pack(
+        ttk.Label(rec_bar, text="Play opens the Nix ffplay window", style="Hint.TLabel").pack(
             side="left", padx=12
         )
         self.mpc_status = ttk.Label(rec_bar, text="", style="Muted.TLabel")
@@ -1468,28 +1468,47 @@ class RecorderApp(tk.Tk):
             self.after(0, _append)
 
     def refresh_windows(self) -> None:
+        if getattr(self, "_win_refreshing", False):
+            return
+        self._win_refreshing = True
         keep_hwnd = None
         sel = self.win_list.selection()
         if sel and sel[0] in self._by_id:
             keep_hwnd = self._by_id[sel[0]].hwnd
-        try:
-            self.windows = list_windows()
-        except Exception as exc:
-            self._log(f"Window list failed: {exc}")
+        self.status_var.set("Asking the Linux desktop for open windows…")
+        self.update_idletasks()
+
+        def work(prefer: int | None = keep_hwnd) -> None:
+            err = ""
+            note = ""
+            found: list = []
+            try:
+                found = list_windows()
+                from compositor import host_list_note
+
+                note = host_list_note()
+            except Exception as exc:
+                err = str(exc)
+            self.after(0, lambda: self._windows_ready(found, note, err, prefer))
+
+        threading.Thread(target=work, daemon=True, name="window-list").start()
+
+    def _windows_ready(
+        self,
+        found: list,
+        note: str,
+        err: str,
+        prefer_hwnd: int | None,
+    ) -> None:
+        self._win_refreshing = False
+        if err:
+            self._log(f"Window list failed: {err}")
+            self.status_var.set("Window list failed")
             return
-        self._apply_filter(prefer_hwnd=keep_hwnd)
-        chrome = [
-            w
-            for w in self.windows
-            if any(
-                bit in (w.exe or "").lower()
-                for bit in ("chrome", "chromium", "msedge", "microsoft-edge")
-            )
-        ]
-        self._log(
-            f"Found {len(self.windows) - 1} windows"
-            + (f", including {len(chrome)} Chrome/Edge" if chrome else ", no Chrome/Edge yet")
-        )
+        self.windows = found
+        self._apply_filter(prefer_hwnd=prefer_hwnd)
+        self._log(f"Found {len(self.windows) - 1} windows. {note}".rstrip())
+        self.status_var.set(f"{len(self.windows) - 1} windows")
 
     def _apply_filter(self, prefer_hwnd: int | None = None) -> None:
         if prefer_hwnd is None:
@@ -2196,7 +2215,9 @@ class RecorderApp(tk.Tk):
     def _sync_play_btn(self) -> None:
         if getattr(self, "play_btn", None) is None:
             return
-        state = "normal" if self.rec_list.selection() else "disabled"
+        # Enabled whenever a file exists. A disabled canvas button swallows the
+        # click with no dialog, which looks like Play does nothing.
+        state = "normal" if self.rec_list.get_children() else "disabled"
         self.play_btn.configure(state=state)
         self._update_rec_info()
 
@@ -2212,9 +2233,18 @@ class RecorderApp(tk.Tk):
         self.rec_info.configure(text=summary or str(path))
 
     def _play_selected(self) -> None:
+        self.status_var.set("Opening Nix ffplay…")
+        self.update_idletasks()
         sel = self.rec_list.selection()
-        if sel:
-            self._play_recording(sel[0])
+        if not sel:
+            kids = self.rec_list.get_children()
+            if not kids:
+                self.status_var.set("No recording to play")
+                messagebox.showinfo("Playback", "There is no recording to play yet.")
+                return
+            sel = (kids[0],)
+            self.rec_list.selection_set(sel[0])
+        self._play_recording(sel[0])
 
     def _on_recording_click(self, event: tk.Event) -> None:
         row = self.rec_list.identify_row(event.y)
@@ -2231,11 +2261,16 @@ class RecorderApp(tk.Tk):
     def _play_recording(self, iid: str) -> None:
         path = self._rec_by_id.get(iid)
         if path is None:
+            self.status_var.set("No recording to play")
+            messagebox.showinfo("Playback", "Select a recording first.")
             return
         try:
             play_recording(path)
             self._log(f"Playing with Nix ffplay: {path.name}")
+            self.status_var.set(f"Playing  ·  {path.name}")
         except Exception as exc:
+            self._log(f"Playback failed: {exc}")
+            self.status_var.set("Playback failed")
             messagebox.showerror("Playback", str(exc))
 
     def _on_close(self) -> None:

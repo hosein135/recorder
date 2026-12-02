@@ -588,13 +588,7 @@ def _walk_tree(parent: int, acc: list[int], seen: set[int], depth: int = 0) -> N
         _walk_tree(child, acc, seen, depth + 1)
 
 
-def list_windows() -> list[WindowInfo]:
-    """Screen-share order: Entire screen first, then windows front to back.
-
-    EWMH client list first (what the window manager considers top-level apps),
-    then a full X tree walk so a host WM that omits _NET_CLIENT_LIST still shows
-    its windows.
-    """
+def _x11_windows() -> list[WindowInfo]:
     found: list[WindowInfo] = []
     seen_info: set[int] = set()
     ordered = _client_list_ids()
@@ -607,7 +601,39 @@ def list_windows() -> list[WindowInfo]:
             continue
         seen_info.add(info.hwnd)
         found.append(info)
-    return [_virtual_screen()] + found
+    return found
+
+
+def list_windows() -> list[WindowInfo]:
+    """Entire screen, then host Wayland windows, then X11/XWayland clients.
+
+    Host GUI apps are Wayland windows. XQueryTree only returns X clients, which
+    on a Wayland desktop are mostly Nix apps. The host list is queried from the
+    session (accessibility bus, GNOME, KDE, sway, Hyprland). An X11 window with
+    the same title is kept, because X11 capture works for that one.
+    """
+    from compositor import refresh_host_windows
+
+    x11_found = _x11_windows()
+    x11_titles = {info.title.strip().lower() for info in x11_found if info.title.strip()}
+    host_found: list[WindowInfo] = []
+    for host in refresh_host_windows():
+        if host.title.strip().lower() in x11_titles:
+            continue
+        host_found.append(
+            WindowInfo(
+                hwnd=host.hid,
+                title=host.title,
+                pid=0,
+                exe=host.app or host.backend,
+                x=host.x,
+                y=host.y,
+                width=host.width,
+                height=host.height,
+                class_name=host.backend,
+            )
+        )
+    return [_virtual_screen()] + host_found + x11_found
 
 
 def window_at_point(x: int, y: int, exclude_hwnds: set[int] | None = None) -> WindowInfo | None:
@@ -647,6 +673,10 @@ def refresh_geometry(info: WindowInfo) -> WindowInfo:
 
 
 def window_is_minimized(hwnd: int) -> bool:
+    from compositor import is_host_window
+
+    if is_host_window(hwnd):
+        return False
     attrs = _attr(hwnd) if hwnd else None
     if attrs is None:
         return True
@@ -782,10 +812,43 @@ def _fit_rect(src_w: int, src_h: int, dst_w: int, dst_h: int) -> tuple[int, int,
 def grab_hwnd_bgra(hwnd: int, out_w: int, out_h: int, *, letterbox: bool = False) -> bytes:
     """One BGRA frame of out_w x out_h.
 
-    Prefer a root-window crop of the window's on-screen rectangle. Compositing
-    WMs (and many VMware/guest setups) reject XGetImage on the client window
-    itself with BadMatch; the root crop is what the user actually sees.
+    Host Wayland windows are captured with the compositor screenshot API.
+    X11 windows use a root-window crop (compositing WMs reject XGetImage on
+    the client window itself with BadMatch).
     """
+    from compositor import grab_host_bgra, is_host_window
+
+    if is_host_window(hwnd):
+        shot = grab_host_bgra(hwnd)
+        if shot is None:
+            from compositor import host_window
+
+            win = host_window(hwnd)
+            name = f"“{win.title}”" if win is not None else "that window"
+            if win is not None and not win.has_geometry:
+                raise RuntimeError(
+                    f"{name} is a host Wayland window listed without screen coordinates, "
+                    "so it cannot be cropped. Pick Entire screen, or a window that shows a size."
+                )
+            raise RuntimeError(
+                f"The desktop did not return pixels for {name}. "
+                "It is a Wayland window; X11 cannot see it."
+            )
+        blob, src_w, src_h = shot
+        need = src_w * src_h * 4
+        raw = np.frombuffer(blob, dtype=np.uint8)
+        if raw.size < need:
+            raise RuntimeError("Host screenshot was shorter than the window")
+        frame = raw[:need].reshape(src_h, src_w, 4)
+        if frame.shape[0] != out_h or frame.shape[1] != out_w or letterbox:
+            if letterbox:
+                canvas = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+                x, y, w, h = _fit_rect(frame.shape[1], frame.shape[0], out_w, out_h)
+                canvas[y : y + h, x : x + w] = _resize(frame, w, h)
+                return canvas.tobytes()
+            frame = _resize(frame, out_w, out_h)
+        return np.ascontiguousarray(frame).tobytes()
+
     attrs = _attr(hwnd)
     if attrs is None:
         raise RuntimeError("Window closed during capture")
@@ -819,6 +882,22 @@ def grab_hwnd_bgra(hwnd: int, out_w: int, out_h: int, *, letterbox: bool = False
 
 
 def grab_screen_bgra(x: int, y: int, src_w: int, src_h: int, out_w: int, out_h: int) -> bytes:
+    """BGRA of a screen rectangle.
+
+    On Wayland the X root only contains XWayland (Nix) clients. The whole
+    desktop is read from the compositor instead, then scaled to out_w x out_h.
+    """
+    from compositor import grab_host_screen, wayland_session
+
+    if wayland_session() and int(x) <= 0 and int(y) <= 0:
+        shot = grab_host_screen()
+        if shot is not None:
+            blob, sw, sh = shot
+            raw = np.frombuffer(blob, dtype=np.uint8)
+            need = sw * sh * 4
+            if raw.size >= need:
+                frame = raw[:need].reshape(sh, sw, 4)
+                return np.ascontiguousarray(_resize(frame, out_w, out_h)).tobytes()
     frame = _grab_root_bgra(x, y, src_w, src_h)
     if frame is None:
         return b"\x00" * (out_w * out_h * 4)

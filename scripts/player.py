@@ -12,6 +12,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 FILE_MANAGERS = ("xdg-open", "pcmanfm", "thunar", "nautilus", "dolphin", "nemo", "caja")
@@ -148,6 +150,41 @@ def player_codec_report(player: Path) -> str:
     )
 
 
+def _spawn_ffplay(cmd: list[str]) -> None:
+    """Start ffplay and raise if it dies immediately with an error.
+
+    Nix SDL follows WAYLAND_DISPLAY and exits without a window. Force the X
+    display (XWayland on a Wayland desktop), which the host session shows.
+    A clean exit (code 0) is a short clip that finished, not a failure.
+    """
+    env = os.environ.copy()
+    env["SDL_VIDEODRIVER"] = "x11"
+    env.pop("WAYLAND_DISPLAY", None)
+    err_f = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_f,
+            start_new_session=True,
+        )
+        time.sleep(0.7)
+        code = proc.poll()
+        err_f.seek(0)
+        text = err_f.read().decode("utf-8", "replace").strip()
+    finally:
+        err_f.close()
+    if code is None or code == 0:
+        return
+    raise RuntimeError(
+        "ffplay exited immediately"
+        + (f":\n{text}" if text else f" (code {code}).")
+        + f"\nCommand: {' '.join(cmd)}"
+    )
+
+
 def play_recording(media: Path) -> None:
     """Open a recording in the Nix ffmpeg-av2 ffplay (AV2 + xHE-AAC)."""
     media = Path(media)
@@ -160,23 +197,22 @@ def play_recording(media: Path) -> None:
     if not media.is_file():
         raise FileNotFoundError(f"Recording is gone: {media}")
 
-    cmd = [
+    base = [
         str(exe),
         "-autoexit",
         "-loglevel",
         "warning",
         "-window_title",
         media.name,
-        str(media),
     ]
-    subprocess.Popen(
-        cmd,
-        close_fds=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    visible = base + ["-alwaysontop", "-x", "960", "-y", "540", str(media)]
+    plain = base + [str(media)]
+    try:
+        _spawn_ffplay(visible)
+    except RuntimeError as exc:
+        if "Unrecognized option" not in str(exc) and "Invalid argument" not in str(exc):
+            raise
+        _spawn_ffplay(plain)
 
 
 def open_folder(folder: Path) -> None:
